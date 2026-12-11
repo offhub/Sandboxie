@@ -66,6 +66,15 @@ struct _KEY_MOUNT {
     volatile ULONG unmount_pending;
     volatile ULONG busy;
 
+    WCHAR boxname[BOXNAME_COUNT];
+    ULONG session_id;
+    PEPROCESS unmount_owner;
+    ULONG64 unmount_cookie;
+    ULONG64 mount_generation;
+    ULONG64 retry_after;
+    ULONG unload_failures;
+    BOOLEAN mounted;
+
 };
 
 
@@ -76,7 +85,8 @@ struct _KEY_MOUNT {
 
 static NTSTATUS Key_MyParseProc_2(OBJ_PARSE_PROC_ARGS_2);
 
-static BOOLEAN Key_MountHive2(PROCESS *proc, KEY_MOUNT *mount);
+static BOOLEAN Key_MountHive2(PROCESS *proc, KEY_MOUNT *mount, BOOLEAN *recover);
+static void Key_HiveRecoveryReap(KEY_MOUNT *mount);
 
 static BOOLEAN Key_MountHive3(
     PROCESS *proc, OBJECT_ATTRIBUTES *target, OBJECT_ATTRIBUTES *source);
@@ -89,6 +99,7 @@ static BOOLEAN Key_MountHive4(
 
 
 NTSTATUS Key_Api_GetUnmountHive(PROCESS *proc, ULONG64 *parms);
+NTSTATUS Key_Api_HiveRecovery(PROCESS *proc, ULONG64 *parms);
 
 NTSTATUS Key_Api_Open(PROCESS *proc, ULONG64 *parms);
 
@@ -110,6 +121,7 @@ NTSTATUS Key_Api_SetLowLabel(PROCESS *proc, ULONG64 *parms);
 
 static LIST Key_Mounts;
 static PERESOURCE Key_MountsLock = NULL;
+static ULONG64 Key_HiveRecoveryCookie = 0;
 
 #ifdef XP_SUPPORT
 static BOOLEAN Key_Have_KB979683 = FALSE;
@@ -184,6 +196,7 @@ _FX BOOLEAN Key_Init(void)
     //
 
     Api_SetFunction(API_GET_UNMOUNT_HIVE,   Key_Api_GetUnmountHive);
+    Api_SetFunction(API_HIVE_RECOVERY,     Key_Api_HiveRecovery);
     Api_SetFunction(API_OPEN_KEY,           Key_Api_Open);
     Api_SetFunction(API_SET_LOW_LABEL_KEY,  Key_Api_SetLowLabel);
 
@@ -224,6 +237,14 @@ _FX void Key_Unload(void)
     // free key mounts data
     //
 
+    {
+        KEY_MOUNT *mount = List_Head(&Key_Mounts);
+        while (mount) {
+            if (mount->unmount_owner)
+                ObDereferenceObject(mount->unmount_owner);
+            mount = List_Next(mount);
+        }
+    }
     Mem_FreeLockResource(&Key_MountsLock);
 }
 
@@ -633,6 +654,8 @@ _FX BOOLEAN Key_MountHive(PROCESS *proc)
     ULONG hive_path_len;
     KEY_MOUNT *mount;
     BOOLEAN failed;
+    BOOLEAN recover = FALSE;
+    KEY_MOUNT *scan;
     KIRQL irql;
 
     //
@@ -670,6 +693,29 @@ mount_loop:
     ExAcquireResourceExclusiveLite(Key_MountsLock, TRUE);
 
     failed = FALSE;
+
+    // Entries with different backing paths can still share one registry root.
+    for (scan = List_Head(&Key_Mounts); scan; scan = List_Next(scan)) {
+        if (_wcsicmp(scan->root_key, proc->box->key_path) != 0)
+            continue;
+        Key_HiveRecoveryReap(scan);
+        if (scan->busy) {
+            if (scan->unmount_owner) {
+                Log_Status(MSG_MOUNT_FAILED, 0x11, STATUS_DEVICE_BUSY);
+                failed = TRUE;
+                goto mount_done;
+            }
+            ExReleaseResourceLite(Key_MountsLock);
+            KeLowerIrql(irql);
+            ZwYieldExecution();
+            goto mount_loop;
+        }
+        if (scan->ref_count && _wcsicmp(scan->hive_path, hive_path) != 0) {
+            Log_Status(MSG_MOUNT_FAILED, 0x11, STATUS_CANNOT_LOAD_REGISTRY_FILE);
+            failed = TRUE;
+            goto mount_done;
+        }
+    }
 
     mount = List_Head(&Key_Mounts);
     while (mount) {
@@ -732,6 +778,9 @@ mount_loop:
 
         else {
 
+            memzero(mount, sizeof(KEY_MOUNT));
+            wcscpy(mount->boxname, proc->box->name);
+            mount->session_id = proc->box->session_id;
             mount->hive_path = hive_path;
             mount->hive_path_len = hive_path_len;
             // ownership of hive_path now belongs to the new mount entry
@@ -795,7 +844,7 @@ mount_loop:
             ExReleaseResourceLite(Key_MountsLock);
             KeLowerIrql(irql);
 
-            if (! Key_MountHive2(proc, mount))
+            if (! Key_MountHive2(proc, mount, &recover))
                 failed = TRUE;
 
             KeRaiseIrql(APC_LEVEL, &irql);
@@ -805,9 +854,31 @@ mount_loop:
 
         if (! failed) {
 
+            if (!mount->ref_count) {
+                mount->mount_generation = ++Key_HiveRecoveryCookie;
+                if (!mount->mount_generation)
+                    mount->mount_generation = ++Key_HiveRecoveryCookie;
+            }
             ++mount->ref_count;
+            mount->mounted = TRUE;
+            wcscpy(mount->boxname, proc->box->name);
+            mount->session_id = proc->box->session_id;
             mount->unmount_pending = FALSE;
+            mount->unload_failures = 0;
+            mount->retry_after = 0;
             proc->key_mount = mount;
+        }
+    }
+
+    if (recover) {
+        for (scan = List_Head(&Key_Mounts); scan; scan = List_Next(scan)) {
+            if (!scan->ref_count &&
+                    _wcsicmp(scan->root_key, proc->box->key_path) == 0) {
+                // Legacy services must not dequeue collision-only recovery.
+                scan->unmount_pending = HIVE_RECOVERY_STALE;
+                scan->unload_failures = 0;
+                scan->retry_after = 0;
+            }
         }
     }
 
@@ -815,6 +886,7 @@ mount_loop:
     // free any resources we still own
     //
 
+mount_done:
     ExReleaseResourceLite(Key_MountsLock);
     KeLowerIrql(irql);
 
@@ -830,7 +902,7 @@ mount_loop:
 //---------------------------------------------------------------------------
 
 
-_FX BOOLEAN Key_MountHive2(PROCESS *proc, KEY_MOUNT *mount)
+_FX BOOLEAN Key_MountHive2(PROCESS *proc, KEY_MOUNT *mount, BOOLEAN *recover)
 {
     UNICODE_STRING hive_path_uni;
     UNICODE_STRING root_key_uni;
@@ -909,6 +981,7 @@ _FX BOOLEAN Key_MountHive2(PROCESS *proc, KEY_MOUNT *mount)
                           hive_path_uni.Length / sizeof(WCHAR) + 1) != 0)
             {
                 status = STATUS_OBJECT_NAME_COLLISION;
+                *recover = TRUE;
             }
         }
 
@@ -1286,6 +1359,8 @@ _FX void Key_UnmountHive(PROCESS *proc)
         //
 
         proc->key_mount->unmount_pending = TRUE;
+        proc->key_mount->unload_failures = 0;
+        proc->key_mount->retry_after = 0;
         send_msg = TRUE;
 
     } else
@@ -1304,6 +1379,188 @@ _FX void Key_UnmountHive(PROCESS *proc)
 
         Api_SendServiceMessage(SVC_UNMOUNT_HIVE, sizeof(msg), &msg);
     }
+}
+
+
+//---------------------------------------------------------------------------
+// Key_HiveRecoveryReap
+//---------------------------------------------------------------------------
+
+
+static void Key_HiveRecoveryReap(KEY_MOUNT *mount)
+{
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = 0;
+    // A timer must never revoke a claim while its owner may still unload.
+    if (mount->unmount_owner && KeWaitForSingleObject(
+            mount->unmount_owner, Executive, KernelMode, FALSE,
+            &timeout) == STATUS_SUCCESS) {
+        ObDereferenceObject(mount->unmount_owner);
+        mount->unmount_owner = NULL;
+        mount->unmount_cookie = 0;
+        mount->busy = FALSE;
+        mount->unmount_pending = HIVE_RECOVERY_STALE;
+        mount->unload_failures = 0;
+        mount->retry_after = 0;
+    }
+}
+
+
+//---------------------------------------------------------------------------
+// Key_Api_HiveRecovery
+//---------------------------------------------------------------------------
+
+
+_FX NTSTATUS Key_Api_HiveRecovery(PROCESS *proc, ULONG64 *parms)
+{
+    API_HIVE_RECOVERY_ARGS *args = (API_HIVE_RECOVERY_ARGS *)parms;
+    API_HIVE_RECOVERY_INFO *info;
+    KEY_MOUNT *mount, *scan, *selected = NULL;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+    KIRQL irql;
+
+    if (proc || PsGetCurrentProcessId() != Api_ServiceProcessId)
+        return STATUS_ACCESS_DENIED;
+    if (args->info_len.val != sizeof(API_HIVE_RECOVERY_INFO) ||
+            args->operation.val > HIVE_RECOVERY_QUERY)
+        return STATUS_INVALID_PARAMETER;
+
+    // Keep the large, fixed-width wire structure off the kernel stack.
+    info = Mem_Alloc(Driver_Pool, sizeof(API_HIVE_RECOVERY_INFO));
+    if (!info)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    __try {
+        ProbeForRead(args->info.val, sizeof(*info), sizeof(ULONG64));
+        memcpy(info, args->info.val, sizeof(*info));
+        ProbeForWrite(args->info.val, sizeof(*info), sizeof(ULONG64));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        Mem_Free(info, sizeof(*info));
+        return status;
+    }
+    if (info->version != HIVE_RECOVERY_VERSION) {
+        Mem_Free(info, sizeof(*info));
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    KeRaiseIrql(APC_LEVEL, &irql);
+    ExAcquireResourceExclusiveLite(Key_MountsLock, TRUE);
+    __try {
+        for (mount = List_Head(&Key_Mounts); mount; mount = List_Next(mount))
+            Key_HiveRecoveryReap(mount);
+
+        if (args->operation.val == HIVE_RECOVERY_INIT) {
+            // Reconcile known idle roots after service restart, not arbitrary
+            // registry keys whose names merely resemble a sandbox root.
+            for (mount = List_Head(&Key_Mounts); mount; mount = List_Next(mount)) {
+                if (!Key_NeverUnmountHives && mount->mounted &&
+                        !mount->ref_count && !mount->busy) {
+                    if (!mount->unmount_pending)
+                        mount->unmount_pending = HIVE_RECOVERY_STALE;
+                    mount->unload_failures = 0;
+                    mount->retry_after = 0;
+                }
+            }
+            status = STATUS_SUCCESS;
+        }
+        else if (args->operation.val == HIVE_RECOVERY_COMPLETE) {
+            status = STATUS_INVALID_PARAMETER;
+            for (mount = List_Head(&Key_Mounts); mount; mount = List_Next(mount)) {
+                if (mount->unmount_owner != PsGetCurrentProcess() ||
+                        !info->cookie || mount->unmount_cookie != info->cookie)
+                    continue;
+                if (info->result == STATUS_SUCCESS) {
+                    for (scan = List_Head(&Key_Mounts); scan; scan = List_Next(scan)) {
+                        if (_wcsicmp(scan->root_key, mount->root_key) == 0) {
+                            scan->unmount_pending = FALSE;
+                            scan->mounted = FALSE;
+                            scan->unload_failures = 0;
+                            scan->retry_after = 0;
+                        }
+                    }
+                }
+                else if (info->result == STATUS_PENDING) {
+                    // A process may exist before it acquires its hive reference.
+                    mount->retry_after = KeQueryInterruptTime() + 10000000;
+                }
+                else {
+                    ++mount->unload_failures;
+                    // An ownership mismatch must not be retried repeatedly.
+                    if (info->result == STATUS_OBJECT_NAME_COLLISION ||
+                            mount->unload_failures >= 5)
+                        mount->retry_after = ~(ULONG64)0;
+                    else
+                        mount->retry_after = KeQueryInterruptTime() +
+                            ((ULONG64)10000000 << mount->unload_failures);
+                }
+                mount->busy = FALSE;
+                mount->unmount_cookie = 0;
+                ObDereferenceObject(mount->unmount_owner);
+                mount->unmount_owner = NULL;
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
+        else {
+            for (mount = List_Head(&Key_Mounts); mount; mount = List_Next(mount)) {
+                if (Key_NeverUnmountHives)
+                    break;
+                if (!mount->mounted || mount->ref_count || mount->busy || !mount->unmount_pending ||
+                        mount->retry_after > KeQueryInterruptTime())
+                    continue;
+                if (args->operation.val == HIVE_RECOVERY_CLAIM) {
+                    if (mount->mount_generation != info->cookie)
+                        continue;
+                }
+                else if (mount->mount_generation <= info->cookie ||
+                        (selected && mount->mount_generation >= selected->mount_generation))
+                    continue;
+                for (scan = List_Head(&Key_Mounts); scan; scan = List_Next(scan)) {
+                    if (_wcsicmp(scan->root_key, mount->root_key) == 0 &&
+                            (scan->ref_count || scan->busy))
+                        break;
+                }
+                if (scan)
+                    continue;
+                if (mount->root_key_len > sizeof(info->root) ||
+                        mount->hive_path_len > sizeof(info->hive_path))
+                    continue;
+                selected = mount;
+            }
+            if (selected) {
+                mount = selected;
+                memzero(info, sizeof(*info));
+                info->version = HIVE_RECOVERY_VERSION;
+                info->session_id = mount->session_id;
+                info->cookie = mount->mount_generation;
+                if (args->operation.val == HIVE_RECOVERY_CLAIM) {
+                    info->cookie = ++Key_HiveRecoveryCookie;
+                    if (!info->cookie)
+                        info->cookie = ++Key_HiveRecoveryCookie;
+                }
+                info->recovery = mount->unmount_pending;
+                wcscpy(info->boxname, mount->boxname);
+                memcpy(info->root, mount->root_key, mount->root_key_len);
+                memcpy(info->hive_path, mount->hive_path, mount->hive_path_len);
+                // Publish before claiming so a bad output buffer cannot strand
+                // a live owner's claim. The lock excludes competing callers.
+                memcpy(args->info.val, info, sizeof(*info));
+                if (args->operation.val == HIVE_RECOVERY_CLAIM) {
+                    ObReferenceObject(PsGetCurrentProcess());
+                    mount->unmount_owner = PsGetCurrentProcess();
+                    mount->unmount_cookie = info->cookie;
+                    mount->busy = TRUE;
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
+    ExReleaseResourceLite(Key_MountsLock);
+    KeLowerIrql(irql);
+    Mem_Free(info, sizeof(*info));
+    return status;
 }
 
 
@@ -1348,7 +1605,7 @@ unmount_loop:
     mount = List_Head(&Key_Mounts);
     while (mount) {
 
-        if (mount->ref_count == 0 && mount->unmount_pending) {
+        if (mount->ref_count == 0 && mount->unmount_pending == TRUE) {
 
             if (mount->busy) {
 

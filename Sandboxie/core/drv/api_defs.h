@@ -166,6 +166,7 @@ enum {
     API_MONITOR_PUT_EX,
     API_UPDATE_CONF,
     API_VERIFY,
+    API_HIVE_RECOVERY,
 
     API_LAST
 };
@@ -378,6 +379,33 @@ API_ARGS_BEGIN(API_GET_UNMOUNT_HIVE_ARGS)
 API_ARGS_FIELD(WCHAR *,path)
 API_ARGS_CLOSE(API_GET_UNMOUNT_HIVE_ARGS)
 
+// Versioned service-only protocol; the legacy dequeue ABI is unchanged.
+#define HIVE_RECOVERY_VERSION 1
+#define HIVE_RECOVERY_INIT 0
+#define HIVE_RECOVERY_CLAIM 1
+#define HIVE_RECOVERY_COMPLETE 2
+#define HIVE_RECOVERY_QUERY 3
+#define HIVE_RECOVERY_STALE 2
+
+typedef struct _API_HIVE_RECOVERY_INFO {
+    ULONG version;
+    ULONG session_id;
+    ULONG64 cookie;
+    LONG result;
+    ULONG recovery;
+    WCHAR boxname[BOXNAME_COUNT];
+    WCHAR root[MAX_REG_ROOT_LEN];
+    WCHAR hive_path[2048];
+} API_HIVE_RECOVERY_INFO;
+typedef char API_HIVE_RECOVERY_INFO_LAYOUT[
+    sizeof(API_HIVE_RECOVERY_INFO) == 4712 ? 1 : -1];
+
+API_ARGS_BEGIN(API_HIVE_RECOVERY_ARGS)
+API_ARGS_FIELD(ULONG,operation)
+API_ARGS_FIELD(API_HIVE_RECOVERY_INFO *,info)
+API_ARGS_FIELD(ULONG,info_len)
+API_ARGS_CLOSE(API_HIVE_RECOVERY_ARGS)
+
 
 API_ARGS_BEGIN(API_GET_FILE_NAME_ARGS)
 API_ARGS_FIELD(HANDLE,handle)
@@ -533,13 +561,7 @@ typedef struct _SVC_PROCESS_MSG {
 } SVC_PROCESS_MSG;
 
 
-typedef struct _SVC_REGHIVE_MSG {
-
-    ULONG process_id;
-    ULONG session_id;
-    WCHAR boxname[BOXNAME_COUNT];
-
-} SVC_REGHIVE_MSG;
+#include "../../common/hive_messages.h"
 
 
 //---------------------------------------------------------------------------

@@ -27,6 +27,10 @@
 #include <map>
 #include <vector>
 #include <string>
+#include <memory>
+#include "common/hive_messages.h"
+
+struct _API_HIVE_RECOVERY_INFO;
 
 class DriverAssist
 {
@@ -42,6 +46,7 @@ public:
     static void Shutdown();
 
     static bool IsDriverReady();
+    static void SetHiveRecoveryReady();
 
     static void InitializeSidCache();
 
@@ -101,12 +106,24 @@ private:
     //
 
     void HiveMounted(void *_msg);
+    void FinishHiveCallback();
+    void ApplyHiveRegistrations(const WCHAR* root);
 
     //
     // unmount registry hive
     //
 
     void UnmountHive(void *_msg);
+
+    static DWORD HiveWorkerStub(void *parm);
+    void HiveWorker();
+    void RecoverHive(_API_HIVE_RECOVERY_INFO& info);
+
+    struct HiveRootLock;
+    struct HiveRootLess {
+        bool operator()(const std::wstring& left, const std::wstring& right) const;
+    };
+    std::shared_ptr<HiveRootLock> GetHiveRootLock(const WCHAR* root);
 
     //
     // log messages to file
@@ -147,6 +164,25 @@ private:
 
     volatile HANDLE m_PortHandle;
     HANDLE *m_Threads;
+
+    HANDLE m_HiveThread;
+    HANDLE m_HiveStop;
+    HANDLE m_HiveWake;
+    HANDLE m_HiveCallbacksDrained;
+    ULONG m_HiveCallbacks;
+    CRITICAL_SECTION m_HiveCallbacksLock;
+    volatile LONG m_HiveReady;
+    CRITICAL_SECTION m_HiveMessagesLock;
+    std::vector<SVC_REGHIVE_MSG> m_HiveMessages;
+    CRITICAL_SECTION m_HiveRootLocksLock;
+    std::map<std::wstring, std::shared_ptr<HiveRootLock>, HiveRootLess> m_HiveRootLocks;
+    struct HiveRegistration {
+        std::wstring fileRoot;
+        std::wstring regRoot;
+        ULONG session_id;
+    };
+    CRITICAL_SECTION m_HiveRegistrationLock;
+    std::vector<HiveRegistration> m_HiveRegistrations;
 
     volatile bool m_DriverReady;
 

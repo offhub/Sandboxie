@@ -190,6 +190,8 @@ void WINAPI ServiceMain(DWORD argc, WCHAR *argv[])
 
     if (status == 0) {
         status = InitializePipe();
+        if (status == 0)
+            DriverAssist::SetHiveRecoveryReady();
 
 		SbieDll_DisableCHPE();
     }
