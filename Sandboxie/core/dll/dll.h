@@ -382,6 +382,7 @@ BOOLEAN Dll_InitMem(void);
 
 void *Dll_Alloc(ULONG size);
 void *Dll_AllocTemp(ULONG size);
+void *Dll_AllocTempEx(ULONG size, BOOLEAN can_fail);
 void Dll_Free(void *ptr);
 
 void *Dll_AllocCode128(void);
@@ -491,6 +492,8 @@ void Handle_SetupDuplicate(HANDLE OldFileHandle, HANDLE NewFileHandle);
 void File_DoAutoRecover(BOOLEAN force);
 
 NTSTATUS File_CreateBoxedPath(const WCHAR *PathToCreate);
+
+NTSTATUS File_ResolveAfUnixPath(const WCHAR *Path, BOOLEAN Bind, WCHAR **ResolvedPath);
 
 HANDLE File_GetTrueHandle(HANDLE FileHandle, BOOLEAN *pIsOpenPath);
 
