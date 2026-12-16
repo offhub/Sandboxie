@@ -625,6 +625,7 @@ _FX NTSTATUS File_OpenForMerge(
     THREAD_DATA *TlsData = Dll_GetTlsData(NULL);
 
     Dll_PushTlsNameBuffer(TlsData);
+    __try {
 
 	InitializeObjectAttributes(
 		&objattrs, &objname, OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -663,7 +664,7 @@ _FX NTSTATUS File_OpenForMerge(
     else {
         if (File_CheckDeletedParent(CopyPath)) {
             status = STATUS_OBJECT_PATH_NOT_FOUND;
-            goto finish;
+            __leave;
         }
     }
 
@@ -714,7 +715,7 @@ _FX NTSTATUS File_OpenForMerge(
 			HANDLE handle = merge->files[0].handle;
 			merge->files[0].handle = NULL;
 			__sys_NtClose(handle);
-			goto finish;
+			__leave;
 		}
 
         //
@@ -739,7 +740,7 @@ _FX NTSTATUS File_OpenForMerge(
 			NoCopyPath = TRUE;
 		}
 		else
-			goto finish;
+			__leave;
 	}
 
 	//
@@ -846,15 +847,16 @@ _FX NTSTATUS File_OpenForMerge(
 				    // update the copy file name
 				    //
 
-				    Dll_PushTlsNameBuffer(TlsData);
-
 				    WCHAR* TruePath2, *CopyPath2;
-				    RtlInitUnicodeString(&objname, Relocation);
-				    File_GetName(NULL, &objname, &TruePath2, &CopyPath2, NULL);
+				    Dll_PushTlsNameBuffer(TlsData);
+				    __try {
+				        RtlInitUnicodeString(&objname, Relocation);
+				        File_GetName(NULL, &objname, &TruePath2, &CopyPath2, NULL);
+				    } __finally {
+				        Dll_PopTlsNameBuffer(TlsData);
+				    }
 
-				    Dll_PopTlsNameBuffer(TlsData);
-
-				    // note: pop leaves TruePath2 valid we can still use it
+				    // note: pop leaves CopyPath2 valid we can still use it
 
 				    CopyPath = Dll_GetTlsNameBuffer(TlsData, COPY_NAME_BUFFER, (wcslen(CopyPath2) + 1) * sizeof(WCHAR));
 				    wcscpy(CopyPath, CopyPath2);
@@ -873,7 +875,7 @@ _FX NTSTATUS File_OpenForMerge(
 
 		status = STATUS_BAD_INITIAL_PC;
 
-		goto finish;
+		__leave;
 	}
 
 	if (TruePathDeleted)
@@ -977,7 +979,7 @@ _FX NTSTATUS File_OpenForMerge(
 			if (status == STATUS_ACCESS_DENIED)
 				status = STATUS_BAD_INITIAL_PC;
 
-			goto finish;
+			__leave;
 		}
 
 		status = STATUS_SUCCESS;
@@ -1066,8 +1068,9 @@ skip_true_file:
         }
     }
 
-finish:
-    Dll_PopTlsNameBuffer(TlsData);
+    } __finally {
+        Dll_PopTlsNameBuffer(TlsData);
+    }
 
 	return status;
 }

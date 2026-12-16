@@ -327,15 +327,18 @@ _FX FILE_GUID *File_GetLinkForGuid(const WCHAR* guid_str)
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    guid = List_Head(File_GuidLinks);
-    while (guid) {
-        if (_wcsnicmp(guid->guid, guid_str, 38) == 0)
-            break;
-        guid = List_Next(guid);
+    __try {
+        guid = List_Head(File_GuidLinks);
+        while (guid) {
+            if (_wcsnicmp(guid->guid, guid_str, 38) == 0)
+                break;
+            guid = List_Next(guid);
+        }
+    } __finally {
+        // A successful lookup transfers the lock to the caller.
+        if (AbnormalTermination() || !guid)
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
-
-    if(!guid)
-        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
 
     return guid;
 }
