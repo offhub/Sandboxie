@@ -1299,8 +1299,13 @@ _FX NTSTATUS File_GetName(
 
         if (drive || guid) {
 
-            File_GetName_ConvertLinks(
-                TlsData, OutTruePath, convert_wow64_link);
+            __try {
+                File_GetName_ConvertLinks(
+                    TlsData, OutTruePath, convert_wow64_link);
+            } __finally {
+                if (AbnormalTermination())
+                    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+            }
 
             LeaveCriticalSection(File_DrivesAndLinks_CritSec);
 
@@ -2433,6 +2438,8 @@ _FX BOOLEAN File_GetName_ConvertLinks(
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
+    __try {
+
     link = List_Head(File_PermLinks);
     while (link) {
 
@@ -2466,6 +2473,11 @@ _FX BOOLEAN File_GetName_ConvertLinks(
 
         } else
             link = List_Next(link);
+    }
+
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
 
     LeaveCriticalSection(File_DrivesAndLinks_CritSec);

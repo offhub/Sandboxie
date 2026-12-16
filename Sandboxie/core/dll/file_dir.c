@@ -462,113 +462,122 @@ _FX NTSTATUS File_Merge(
 
     TruePath_len = wcslen(TruePath) * sizeof(WCHAR);
 
+    BOOLEAN lock_owned = TRUE;
     EnterCriticalSection(&File_DirHandles_CritSec);
 
-    merge = List_Head(&File_DirHandles);
-    while (merge) {
+    __try {
+        merge = List_Head(&File_DirHandles);
+        while (merge) {
 
-        FILE_MERGE *next = List_Next(merge);
+            FILE_MERGE *next = List_Next(merge);
 
-        if (merge->handle == FileHandle) {
+            if (merge->handle == FileHandle) {
 
-            if ((! RestartScan) &&
-                merge->name_len == TruePath_len &&
-                _wcsicmp(merge->name, TruePath) == 0) {
+                if ((! RestartScan) &&
+                    merge->name_len == TruePath_len &&
+                    _wcsicmp(merge->name, TruePath) == 0) {
 
-                //
-                // we found a cached entry for the same handle, and
-                // the same file path, so we are going to use it.
-                //
+                    //
+                    // we found a cached entry for the same handle, and
+                    // the same file path, so we are going to use it.
+                    //
 
-                break;
+                    break;
 
-            } else {
+                } else {
 
-                Handle_UnRegisterHandler(merge->handle, File_NtCloseDir, NULL);
-                List_Remove(&File_DirHandles, merge);
-                File_MergeFree(merge);
+                    Handle_UnRegisterHandler(merge->handle, File_NtCloseDir, NULL);
+                    List_Remove(&File_DirHandles, merge);
+                    File_MergeFree(merge);
+                }
             }
+
+            merge = next;
         }
 
-        merge = next;
+        //
+        // if we don't have a merge entry, create one.  it is inserted
+        // at the end of the list, so the loop above always gets to
+        // look at all existing merge entries and discard stale ones
+        //
+
+        if (! merge) {
+
+            merge = Dll_Alloc(sizeof(FILE_MERGE) + TruePath_len + sizeof(WCHAR));
+            memzero(merge, sizeof(FILE_MERGE));
+
+            merge->files = Dll_Alloc(sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
+            memzero(merge->files, sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
+
+            merge->handle = FileHandle;
+            merge->cant_merge = FALSE;
+            merge->first_request = TRUE;
+
+            if (*FileMask) {
+                RtlInitUnicodeString(&merge->file_mask, *FileMask);
+                *FileMask = NULL;
+            }
+
+            merge->name_len = TruePath_len;
+            memcpy(merge->name, TruePath, TruePath_len + sizeof(WCHAR));
+
+            if (TruePath_len >= wcslen(_tsclient) * sizeof(WCHAR) &&
+                    _wcsnicmp(TruePath, _tsclient, wcslen(_tsclient)) == 0) {
+                //
+                // shares provided by Remote Desktop can't provide file IDs
+                //
+                merge->files[0].no_file_ids = TRUE;
+            }
+
+            List_Insert_After(&File_DirHandles, NULL, merge);
+            Handle_RegisterHandler(merge->handle, File_NtCloseDir, NULL, FALSE);
+        }
+
+        //
+        // open the directory for the true path
+        //
+
+        if (merge->cant_merge) {
+
+            //
+            // if cant_merge is set, then we already know that either TruePath
+            // or CopyPath exist, but not both, so return special status
+            //
+
+            status = STATUS_BAD_INITIAL_PC;
+
+        } else if (!merge->files[0].handle) {
+
+            //
+            // open the true and copy directories, if we haven't already.
+            // we don't check for merge->true_file.handle, because it is
+            // a possible scenario that only merge->copy_file.handle exists
+            //
+
+            status = File_OpenForMerge(merge, TruePath, CopyPath);
+
+            if (status == STATUS_BAD_INITIAL_PC)
+                merge->cant_merge = TRUE;
+
+        } else
+
+            status = STATUS_SUCCESS;
+
+        //
+        // finish
+        //
+
+        if (! NT_SUCCESS(status)) {
+            LeaveCriticalSection(&File_DirHandles_CritSec);
+            lock_owned = FALSE;
+        }
+
+        *out_merge = merge;
+    } __finally {
+        if (AbnormalTermination() && lock_owned)
+            LeaveCriticalSection(&File_DirHandles_CritSec);
     }
 
-    //
-    // if we don't have a merge entry, create one.  it is inserted
-    // at the end of the list, so the loop above always gets to
-    // look at all existing merge entries and discard stale ones
-    //
-
-    if (! merge) {
-
-        merge = Dll_Alloc(sizeof(FILE_MERGE) + TruePath_len + sizeof(WCHAR));
-        memzero(merge, sizeof(FILE_MERGE));
-
-		merge->files = Dll_Alloc(sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
-		memzero(merge->files, sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
-
-        merge->handle = FileHandle;
-        merge->cant_merge = FALSE;
-        merge->first_request = TRUE;
-
-        if (*FileMask) {
-            RtlInitUnicodeString(&merge->file_mask, *FileMask);
-            *FileMask = NULL;
-        }
-
-        merge->name_len = TruePath_len;
-        memcpy(merge->name, TruePath, TruePath_len + sizeof(WCHAR));
-
-        if (TruePath_len >= wcslen(_tsclient) * sizeof(WCHAR) &&
-                _wcsnicmp(TruePath, _tsclient, wcslen(_tsclient)) == 0) {
-            //
-            // shares provided by Remote Desktop can't provide file IDs
-            //
-			merge->files[0].no_file_ids = TRUE;
-        }
-
-        List_Insert_After(&File_DirHandles, NULL, merge);
-        Handle_RegisterHandler(merge->handle, File_NtCloseDir, NULL, FALSE);
-    }
-
-    //
-    // open the directory for the true path
-    //
-
-    if (merge->cant_merge) {
-
-        //
-        // if cant_merge is set, then we already know that either TruePath
-        // or CopyPath exist, but not both, so return special status
-        //
-
-        status = STATUS_BAD_INITIAL_PC;
-
-    } else if (!merge->files[0].handle) {
-
-        //
-        // open the true and copy directories, if we haven't already.
-        // we don't check for merge->true_file.handle, because it is
-        // a possible scenario that only merge->copy_file.handle exists
-        //
-
-        status = File_OpenForMerge(merge, TruePath, CopyPath);
-
-        if (status == STATUS_BAD_INITIAL_PC)
-            merge->cant_merge = TRUE;
-
-    } else
-
-        status = STATUS_SUCCESS;
-
-    //
-    // finish
-    //
-
-    if (! NT_SUCCESS(status))
-        LeaveCriticalSection(&File_DirHandles_CritSec);
-
-    *out_merge = merge;
     return status;
 }
 
@@ -3118,57 +3127,64 @@ _FX NTSTATUS File_NtQueryVolumeInformationFile(
             const FILE_DRIVE *drive =
                 File_GetDriveForPath(path, wcslen(path));
             if (drive) {
-
-                //
-                // append a suffix backslash to open the drive root
-                //
-
-                UNICODE_STRING objname;
-                OBJECT_ATTRIBUTES objattrs;
-
-                objname.Buffer = Dll_Alloc((drive->len + 4) * sizeof(WCHAR));
-                wmemcpy(objname.Buffer, drive->path, drive->len);
-                objname.Buffer[drive->len    ] = L'\\';
-                objname.Buffer[drive->len + 1] = L'\0';
-
-                objname.Length = (USHORT)(drive->len + 1) * sizeof(WCHAR);
-                objname.MaximumLength = objname.Length + sizeof(WCHAR);
-
-                InitializeObjectAttributes(
-                    &objattrs, &objname, OBJ_CASE_INSENSITIVE, NULL, NULL);
-
-                if (FsInformationClass == FileFsSizeInformation ||
-                    FsInformationClass == FileFsFullSizeInformation) {
+                BOOLEAN lock_owned = TRUE;
+                __try {
 
                     //
-                    // for these info classes we can use a simpler
-                    // and faster open request, the same way the
-                    // GetDiskFreeSpace API does it
+                    // append a suffix backslash to open the drive root
                     //
 
-                    status = __sys_NtOpenFile(
-                        &handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &objattrs,
-                        IoStatusBlock, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            FILE_SYNCHRONOUS_IO_NONALERT |
-                            FILE_DIRECTORY_FILE |
-                            FILE_OPEN_FOR_FREE_SPACE_QUERY);
+                    UNICODE_STRING objname;
+                    OBJECT_ATTRIBUTES objattrs;
 
-                } else {
+                    objname.Buffer = Dll_Alloc((drive->len + 4) * sizeof(WCHAR));
+                    wmemcpy(objname.Buffer, drive->path, drive->len);
+                    objname.Buffer[drive->len    ] = L'\\';
+                    objname.Buffer[drive->len + 1] = L'\0';
 
-                    status = __sys_NtCreateFile(
-                        &handle, GENERIC_READ | SYNCHRONIZE, &objattrs,
-                        IoStatusBlock, NULL, 0, FILE_SHARE_VALID_FLAGS,
-                        FILE_OPEN,
-                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                        NULL, 0);
+                    objname.Length = (USHORT)(drive->len + 1) * sizeof(WCHAR);
+                    objname.MaximumLength = objname.Length + sizeof(WCHAR);
+
+                    InitializeObjectAttributes(
+                        &objattrs, &objname, OBJ_CASE_INSENSITIVE, NULL, NULL);
+
+                    if (FsInformationClass == FileFsSizeInformation ||
+                        FsInformationClass == FileFsFullSizeInformation) {
+
+                        //
+                        // for these info classes we can use a simpler
+                        // and faster open request, the same way the
+                        // GetDiskFreeSpace API does it
+                        //
+
+                        status = __sys_NtOpenFile(
+                            &handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &objattrs,
+                            IoStatusBlock, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                FILE_SYNCHRONOUS_IO_NONALERT |
+                                FILE_DIRECTORY_FILE |
+                                FILE_OPEN_FOR_FREE_SPACE_QUERY);
+
+                    } else {
+
+                        status = __sys_NtCreateFile(
+                            &handle, GENERIC_READ | SYNCHRONIZE, &objattrs,
+                            IoStatusBlock, NULL, 0, FILE_SHARE_VALID_FLAGS,
+                            FILE_OPEN,
+                            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                            NULL, 0);
+                    }
+
+                    Dll_Free(objname.Buffer);
+
+                    if (! NT_SUCCESS(status))
+                        handle = FileHandle;
+
+                    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+                    lock_owned = FALSE;
+                } __finally {
+                    if (AbnormalTermination() && lock_owned)
+                        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
                 }
-
-                Dll_Free(objname.Buffer);
-
-                if (! NT_SUCCESS(status))
-                    handle = FileHandle;
-
-                LeaveCriticalSection(File_DrivesAndLinks_CritSec);
             }
         }
 

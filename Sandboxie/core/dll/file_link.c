@@ -123,28 +123,35 @@ _FX const FILE_DRIVE *File_GetDriveForPath(const WCHAR *Path, ULONG PathLen)
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    for (i = 0; i < 26; ++i) {
+    __try {
 
-        drive = File_Drives[i];
-        if (drive) {
+        for (i = 0; i < 26; ++i) {
 
-            if (PathLen >= drive->len
-                    && _wcsnicmp(Path, drive->path, drive->len) == 0) {
+            drive = File_Drives[i];
+            if (drive) {
 
-                //
-                // make sure access to \Device\HarddiskVolume10 (for M:),
-                // for instance, is not matched by \Device\HarddiskVolume1
-                // (for C:), by requiring a backslash or null character
-                // to follow the matching drive path
-                //
+                if (PathLen >= drive->len
+                        && _wcsnicmp(Path, drive->path, drive->len) == 0) {
 
-                const WCHAR *ptr = Path + drive->len;
-                if (*ptr == L'\\' || *ptr == L'\0')
-                    break;
+                    //
+                    // make sure access to \Device\HarddiskVolume10 (for M:),
+                    // for instance, is not matched by \Device\HarddiskVolume1
+                    // (for C:), by requiring a backslash or null character
+                    // to follow the matching drive path
+                    //
+
+                    const WCHAR *ptr = Path + drive->len;
+                    if (*ptr == L'\\' || *ptr == L'\0')
+                        break;
+                }
+
+                drive = NULL;
             }
-
-            drive = NULL;
         }
+
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
 
     if (! drive)
@@ -240,16 +247,22 @@ _FX const FILE_DRIVE *File_GetDriveForUncPath(
 
 _FX FILE_DRIVE *File_GetDriveForLetter(WCHAR drive_letter)
 {
-    FILE_DRIVE *drive;
+    FILE_DRIVE *drive = NULL;
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    if (drive_letter >= L'A' && drive_letter <= L'Z')
-        drive = File_Drives[drive_letter - L'A'];
-    else if (drive_letter >= L'a' && drive_letter <= L'z')
-        drive = File_Drives[drive_letter - L'a'];
-    else
-        drive = NULL;
+    __try {
+        if (drive_letter >= L'A' && drive_letter <= L'Z')
+            drive = File_Drives[drive_letter - L'A'];
+        else if (drive_letter >= L'a' && drive_letter <= L'z')
+            drive = File_Drives[drive_letter - L'a'];
+        else
+            drive = NULL;
+
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+    }
 
     if (! drive)
         LeaveCriticalSection(File_DrivesAndLinks_CritSec);
@@ -265,29 +278,35 @@ _FX FILE_DRIVE *File_GetDriveForLetter(WCHAR drive_letter)
 
 _FX FILE_GUID *File_GetGuidForPath(const WCHAR *Path, ULONG PathLen)
 {
-    FILE_GUID *guid;
+    FILE_GUID *guid = NULL;
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    guid = List_Head(File_GuidLinks);
-    while (guid) {
+    __try {
+        guid = List_Head(File_GuidLinks);
+        while (guid) {
 
-        if (PathLen >= guid->len
-                && _wcsnicmp(Path, guid->path, guid->len) == 0) {
+            if (PathLen >= guid->len
+                    && _wcsnicmp(Path, guid->path, guid->len) == 0) {
 
-            //
-            // make sure access to \Device\HarddiskVolume10 (for M:),
-            // for instance, is not matched by \Device\HarddiskVolume1
-            // (for C:), by requiring a backslash or null character
-            // to follow the matching drive path
-            //
+                //
+                // make sure access to \Device\HarddiskVolume10 (for M:),
+                // for instance, is not matched by \Device\HarddiskVolume1
+                // (for C:), by requiring a backslash or null character
+                // to follow the matching drive path
+                //
 
-            const WCHAR *ptr = Path + guid->len;
-            if (*ptr == L'\\' || *ptr == L'\0')
-                break;
+                const WCHAR *ptr = Path + guid->len;
+                if (*ptr == L'\\' || *ptr == L'\0')
+                    break;
+            }
+
+            guid = List_Next(guid);
         }
 
-        guid = List_Next(guid);
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
 
     if(!guid)
@@ -648,123 +667,123 @@ _FX WCHAR *File_TranslateTempLinks(
 
     ret = NULL;
 
-    //
-    // on first loop throughout this function, clean old entries
-    //
-
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    if (ticks - cleanup_ticks > 1000) {
+    __try {
+        //
+        // on first loop throughout this function, clean old entries
+        //
 
-        cleanup_ticks = ticks;
+        if (ticks - cleanup_ticks > 1000) {
+
+            cleanup_ticks = ticks;
+
+            link = List_Head(File_TempLinks);
+            while (link) {
+                FILE_LINK *next_link = List_Next(link);
+                if (ticks - link->ticks > 10 * 1000) {
+                    List_Remove(File_TempLinks, link);
+                    Dll_Free(link);
+                }
+                link = next_link;
+            }
+        }
+
+        //
+        // look for an exact match in the list of temporary links
+        //
 
         link = List_Head(File_TempLinks);
         while (link) {
-            FILE_LINK *next_link = List_Next(link);
-            if (ticks - link->ticks > 10 * 1000) {
-                List_Remove(File_TempLinks, link);
-                Dll_Free(link);
-            }
-            link = next_link;
-        }
-    }
 
-    //
-    // look for an exact match in the list of temporary links
-    //
+            if (link->src_len == TruePath_len
+                    && 0 == _wcsnicmp(link->src, TruePath, TruePath_len)) {
 
-    link = List_Head(File_TempLinks);
-    while (link) {
+                if (! link->same) {
 
-        if (link->src_len == TruePath_len
-                && 0 == _wcsnicmp(link->src, TruePath, TruePath_len)) {
+                    //
+                    // link->dst is different from link->src, so we need to
+                    // append the last component to link->dst
+                    //
 
-            if (! link->same) {
+                    ULONG rem = wcslen(TruePath) - TruePath_len + 1;
+                    ret = Dll_AllocTemp((link->dst_len + rem) * sizeof(WCHAR));
+                    wmemcpy(ret, link->dst, link->dst_len);
+                    wmemcpy(ret + link->dst_len, TruePath + TruePath_len, rem);
+                }
 
-                //
-                // link->dst is different from link->src, so we need to
-                // append the last component to link->dst
-                //
-
-                ULONG rem = wcslen(TruePath) - TruePath_len + 1;
-                ret = Dll_AllocTemp((link->dst_len + rem) * sizeof(WCHAR));
-                wmemcpy(ret, link->dst, link->dst_len);
-                wmemcpy(ret + link->dst_len, TruePath + TruePath_len, rem);
+                __leave;
             }
 
-            goto finish;
+            link = List_Next(link);
         }
 
-        link = List_Next(link);
-    }
-
-    //
-    // if there was no exact match then process the path
-    //
-
-    if (StripLastPathComponent)
-        TruePath[TruePath_len] = L'\0';
-
-    ret = File_TranslateTempLinks_2(TruePath, TruePath_len);
-
-    if (StripLastPathComponent)
-        TruePath[TruePath_len] = L'\\';
-
-    //
-    // add a link from the original true path to the final result
-    //
-
-    link = List_Head(File_TempLinks);
-    while (link) {
-        if (link->src_len == TruePath_len
-                && 0 == _wcsnicmp(link->src, TruePath, TruePath_len))
-            break;
-        link = List_Next(link);
-    }
-
-    if (! link) {
+        //
+        // if there was no exact match then process the path
+        //
 
         if (StripLastPathComponent)
             TruePath[TruePath_len] = L'\0';
 
-        File_AddLink(FALSE, TruePath, ret);
+        ret = File_TranslateTempLinks_2(TruePath, TruePath_len);
 
         if (StripLastPathComponent)
             TruePath[TruePath_len] = L'\\';
+
+        //
+        // add a link from the original true path to the final result
+        //
+
+        link = List_Head(File_TempLinks);
+        while (link) {
+            if (link->src_len == TruePath_len
+                    && 0 == _wcsnicmp(link->src, TruePath, TruePath_len))
+                break;
+            link = List_Next(link);
+        }
+
+        if (! link) {
+
+            if (StripLastPathComponent)
+                TruePath[TruePath_len] = L'\0';
+
+            File_AddLink(FALSE, TruePath, ret);
+
+            if (StripLastPathComponent)
+                TruePath[TruePath_len] = L'\\';
+        }
+
+        //
+        // if result is same as input, then we can return null
+        //
+
+        ret_len = wcslen(ret);
+
+        if (ret_len == TruePath_len && 0 == _wcsnicmp(ret, TruePath, ret_len)) {
+
+            Dll_Free(ret);
+            ret = NULL;
+            __leave;
+        }
+
+        //
+        // append the last component to the return path
+        //
+
+        if (StripLastPathComponent) {
+
+            ULONG  rem_len = wcslen(TruePath) - TruePath_len + 1;
+            WCHAR *tmp_ret = Dll_AllocTemp((ret_len + rem_len) * sizeof(WCHAR));
+            wmemcpy(tmp_ret, ret, ret_len);
+            wmemcpy(tmp_ret + ret_len, TruePath + TruePath_len, rem_len);
+            Dll_Free(ret);
+            ret = tmp_ret;
+        }
+
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
-
-    //
-    // if result is same as input, then we can return null
-    //
-
-    ret_len = wcslen(ret);
-
-    if (ret_len == TruePath_len && 0 == _wcsnicmp(ret, TruePath, ret_len)) {
-
-        Dll_Free(ret);
-        ret = NULL;
-        goto finish;
-    }
-
-    //
-    // append the last component to the return path
-    //
-
-    if (StripLastPathComponent) {
-
-        ULONG  rem_len = wcslen(TruePath) - TruePath_len + 1;
-        WCHAR *tmp_ret = Dll_AllocTemp((ret_len + rem_len) * sizeof(WCHAR));
-        wmemcpy(tmp_ret, ret, ret_len);
-        wmemcpy(tmp_ret + ret_len, TruePath + TruePath_len, rem_len);
-        Dll_Free(ret);
-        ret = tmp_ret;
-    }
-
-    //
-    // finish
-    //
-
-finish:
 
     /*TimeSpentHere += GetTickCount() - ticks;
     if (TimeSpentHere - TimeSpentHereLastReport > 5000) {
@@ -1294,31 +1313,35 @@ _FX const FILE_DRIVE *File_GetDriveAndLinkForPath(
 
     EnterCriticalSection(File_DrivesAndLinks_CritSec);
 
-    link = List_Head(File_PermLinks);
-    while (link) {
+    __try {
+        link = List_Head(File_PermLinks);
+        while (link) {
 
-        const ULONG src_len = link->src_len;
+            const ULONG src_len = link->src_len;
 
-        if (
+            if (
 #ifdef WOW64_FS_REDIR
-            link != File_Wow64FileLink &&
+                link != File_Wow64FileLink &&
 #endif WOW64_FS_REDIR
-            PathLen >= src_len &&
-                (Path[PathLen] == L'\\' || Path[PathLen] == L'\0') &&
-                _wcsnicmp(Path, link->src, src_len) == 0) {
+                PathLen >= src_len &&
+                    (Path[PathLen] == L'\\' || Path[PathLen] == L'\0') &&
+                    _wcsnicmp(Path, link->src, src_len) == 0) {
 
-            *OutLink = link;
-            break;
+                *OutLink = link;
+                break;
+            }
+
+            link = List_Next(link);
         }
 
-        link = List_Next(link);
+        drive = File_GetDriveForPath(Path, PathLen);
+        if (drive)
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+
+    } __finally {
+        if (AbnormalTermination())
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
-
-    drive = File_GetDriveForPath(Path, PathLen);
-    if (drive)
-        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
-
-    // on exit, File_DrivesAndLinks_CritSec is locked just once
 
     return drive;
 }
