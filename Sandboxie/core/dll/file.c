@@ -1236,6 +1236,8 @@ _FX NTSTATUS File_GetName(
 
     } else if (objname_len) {
 
+        BOOLEAN has_drive_letter = FALSE;
+
         if (objname_len >= 6 * sizeof(WCHAR)) {
             if (objname_buf[0] == L'\\' && objname_buf[1] == L'?' &&
                 objname_buf[2] == L'?'  && objname_buf[3] == L'\\' &&
@@ -1244,32 +1246,11 @@ _FX NTSTATUS File_GetName(
                 drive = File_GetDriveForLetter(objname_buf[4]);
                 if (! drive)
                     return STATUS_OBJECT_PATH_NOT_FOUND;
-                objname_buf += 6;
-                objname_len -= 6 * sizeof(WCHAR);
+                has_drive_letter = TRUE;
             }
         }
 
-        if (drive) {
-
-            //
-            // convert a DosDevices name into a full NT path to
-            // the device represented by the drive letter
-            //
-
-            name = Dll_GetTlsNameBuffer(
-                        TlsData, TRUE_NAME_BUFFER,
-                        objname_len + (drive->len + 1) * sizeof(WCHAR));
-
-            *OutTruePath = name;
-
-            wmemcpy(name, drive->path, drive->len);
-            name += drive->len;
-
-            memcpy(name, objname_buf, objname_len);
-            name += objname_len / sizeof(WCHAR);
-            *name = L'\0';
-
-        } else {
+        if (!has_drive_letter) {
 
             //
             // otherwise check if we were already given a full NT path
@@ -1282,32 +1263,40 @@ _FX NTSTATUS File_GetName(
                                 objname_buf, objname_len / sizeof(WCHAR));
             if(!drive && File_UseVolumeGuid)
                 guid = File_GetGuidForPath(objname_buf, objname_len / sizeof(WCHAR));
-
-            if (drive || guid) {
-
-                name = Dll_GetTlsNameBuffer(
-                        TlsData, TRUE_NAME_BUFFER,
-                        objname_len + sizeof(WCHAR));
-
-                *OutTruePath = name;
-
-                memcpy(name, objname_buf, objname_len);
-                name += objname_len / sizeof(WCHAR);
-                *name = L'\0';
-            }
         }
 
         if (drive || guid) {
 
             __try {
+                if (has_drive_letter) {
+                    objname_buf += 6;
+                    objname_len -= 6 * sizeof(WCHAR);
+
+                    // Prefix the remaining DOS path with the drive's device name.
+                    name = Dll_GetTlsNameBuffer(
+                                TlsData, TRUE_NAME_BUFFER,
+                                objname_len + (drive->len + 1) * sizeof(WCHAR));
+
+                    *OutTruePath = name;
+                    wmemcpy(name, drive->path, drive->len);
+                    name += drive->len;
+                } else {
+                    name = Dll_GetTlsNameBuffer(
+                                TlsData, TRUE_NAME_BUFFER,
+                                objname_len + sizeof(WCHAR));
+
+                    *OutTruePath = name;
+                }
+
+                memcpy(name, objname_buf, objname_len);
+                name += objname_len / sizeof(WCHAR);
+                *name = L'\0';
+
                 File_GetName_ConvertLinks(
                     TlsData, OutTruePath, convert_wow64_link);
             } __finally {
-                if (AbnormalTermination())
-                    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+                LeaveCriticalSection(File_DrivesAndLinks_CritSec);
             }
-
-            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
 
         } else {
 
@@ -2476,11 +2465,8 @@ _FX BOOLEAN File_GetName_ConvertLinks(
     }
 
     } __finally {
-        if (AbnormalTermination())
-            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
-
-    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
 
     return converted;
 }

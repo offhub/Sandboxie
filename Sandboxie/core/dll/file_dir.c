@@ -3127,7 +3127,6 @@ _FX NTSTATUS File_NtQueryVolumeInformationFile(
             const FILE_DRIVE *drive =
                 File_GetDriveForPath(path, wcslen(path));
             if (drive) {
-                BOOLEAN lock_owned = TRUE;
                 __try {
 
                     //
@@ -3178,12 +3177,8 @@ _FX NTSTATUS File_NtQueryVolumeInformationFile(
 
                     if (! NT_SUCCESS(status))
                         handle = FileHandle;
-
-                    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
-                    lock_owned = FALSE;
                 } __finally {
-                    if (AbnormalTermination() && lock_owned)
-                        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+                    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
                 }
             }
         }

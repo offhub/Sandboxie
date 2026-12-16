@@ -781,19 +781,8 @@ _FX WCHAR *File_TranslateTempLinks(
         }
 
     } __finally {
-        if (AbnormalTermination())
-            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     }
-
-    /*TimeSpentHere += GetTickCount() - ticks;
-    if (TimeSpentHere - TimeSpentHereLastReport > 5000) {
-        WCHAR txt[256];
-        Sbie_snwprintf(txt, 256, L"Time Spent On Links = %d\n", TimeSpentHere);
-        OutputDebugString(txt);
-        TimeSpentHereLastReport = TimeSpentHere;
-    }*/
-
-    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
     return ret;
 }
 
