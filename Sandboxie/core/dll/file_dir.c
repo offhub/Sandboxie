@@ -73,6 +73,7 @@ typedef struct _FILE_MERGE {
     UNICODE_STRING file_mask;
 	FILE_MERGE_FILE* files; // copy file, snapshot_1 file, snapshot_2 file, ..., true file
 	ULONG files_count;
+	ULONG files_capacity;
 	FILE_MERGE_FILE* true_ptr;
 
     ULONG name_len;     // in bytes, excluding NULL
@@ -462,6 +463,7 @@ _FX NTSTATUS File_Merge(
 
     TruePath_len = wcslen(TruePath) * sizeof(WCHAR);
 
+    BOOLEAN initializing = FALSE;
     BOOLEAN lock_owned = TRUE;
     EnterCriticalSection(&File_DirHandles_CritSec);
 
@@ -506,8 +508,9 @@ _FX NTSTATUS File_Merge(
             merge = Dll_Alloc(sizeof(FILE_MERGE) + TruePath_len + sizeof(WCHAR));
             memzero(merge, sizeof(FILE_MERGE));
 
-            merge->files = Dll_Alloc(sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
-            memzero(merge->files, sizeof(FILE_MERGE_FILE) * (2 + File_Snapshot_Count));
+            merge->files_capacity = 2 + File_Snapshot_Count;
+            merge->files = Dll_Alloc(sizeof(FILE_MERGE_FILE) * merge->files_capacity);
+            memzero(merge->files, sizeof(FILE_MERGE_FILE) * merge->files_capacity);
 
             merge->handle = FileHandle;
             merge->cant_merge = FALSE;
@@ -530,6 +533,7 @@ _FX NTSTATUS File_Merge(
             }
 
             List_Insert_After(&File_DirHandles, NULL, merge);
+            initializing = TRUE;
             Handle_RegisterHandler(merge->handle, File_NtCloseDir, NULL, FALSE);
         }
 
@@ -554,6 +558,7 @@ _FX NTSTATUS File_Merge(
             // a possible scenario that only merge->copy_file.handle exists
             //
 
+            initializing = TRUE;
             status = File_OpenForMerge(merge, TruePath, CopyPath);
 
             if (status == STATUS_BAD_INITIAL_PC)
@@ -567,6 +572,7 @@ _FX NTSTATUS File_Merge(
         // finish
         //
 
+        initializing = FALSE;
         if (! NT_SUCCESS(status)) {
             LeaveCriticalSection(&File_DirHandles_CritSec);
             lock_owned = FALSE;
@@ -574,8 +580,19 @@ _FX NTSTATUS File_Merge(
 
         *out_merge = merge;
     } __finally {
-        if (AbnormalTermination() && lock_owned)
-            LeaveCriticalSection(&File_DirHandles_CritSec);
+        if (AbnormalTermination() && lock_owned) {
+            __try {
+                if (initializing) {
+                    List_Remove(&File_DirHandles, merge);
+                    Handle_UnRegisterHandler(merge->handle, File_NtCloseDir, NULL);
+                    // An open can populate a zeroed slot before files_count advances.
+                    merge->files_count = merge->files_capacity;
+                    File_MergeFree(merge);
+                }
+            } __finally {
+                LeaveCriticalSection(&File_DirHandles_CritSec);
+            }
+        }
     }
 
     return status;
@@ -694,8 +711,9 @@ _FX NTSTATUS File_OpenForMerge(
 
 		if (!NT_SUCCESS(status)) {
 
-			__sys_NtClose(merge->files[0].handle);
+			HANDLE handle = merge->files[0].handle;
 			merge->files[0].handle = NULL;
+			__sys_NtClose(handle);
 			goto finish;
 		}
 
@@ -782,8 +800,9 @@ _FX NTSTATUS File_OpenForMerge(
 
 				if (!NT_SUCCESS(status)) {
 
-					__sys_NtClose(merge->files[merge->files_count].handle);
+					HANDLE handle = merge->files[merge->files_count].handle;
 					merge->files[merge->files_count].handle = NULL;
+					__sys_NtClose(handle);
 
 					TruePathDeleted = TRUE;
 					break; // don't look any further
@@ -950,8 +969,9 @@ _FX NTSTATUS File_OpenForMerge(
 			status != STATUS_OBJECT_PATH_NOT_FOUND) {
 
 			for (ULONG i = 0; i < merge->files_count; i++) {
-				__sys_NtClose(merge->files[i].handle);
+				HANDLE handle = merge->files[i].handle;
 				merge->files[i].handle = NULL;
+				__sys_NtClose(handle);
 			}
 
 			if (status == STATUS_ACCESS_DENIED)
@@ -1038,8 +1058,9 @@ skip_true_file:
 
 			for (ULONG i = 0; i < merge->files_count; i++) {
 				if (merge->files[i].handle) {
-					__sys_NtClose(merge->files[i].handle);
+					HANDLE handle = merge->files[i].handle;
 					merge->files[i].handle = NULL;
+					__sys_NtClose(handle);
 				}
 			}
         }

@@ -916,32 +916,8 @@ check_sandbox_prefix:
             else
                 drive = File_GetDriveForLetter(name[_DriveLen]);
         }
-            
 
-        if (drive) {
-
-            ULONG len = _DriveLen + 1; /* drive letter */
-
-            // skip any suffix after the drive letter
-            if (File_DriveAddSN) {
-                WCHAR* ptr = wcschr(*OutTruePath + _DriveLen + 1, L'\\');
-                if (!ptr) ptr = wcschr(*OutTruePath + _DriveLen + 1, L'\0');
-                len = (ULONG)(ptr - *OutTruePath);
-            }
-
-            File_GetName_FixTruePrefix(TlsData,
-                OutTruePath, &length, len,
-                drive->path, drive->len);
-        }
-        else if (guid) {
-
-            ULONG len = _DriveLen + 38; /* drive guid*/
-
-            File_GetName_FixTruePrefix(TlsData,
-                OutTruePath, &length, len,
-                guid->path, guid->len);
-        }
-        else {
+        if (!drive && !guid) {
 
             //
             // caller specified invalid path for \sandbox\drive\x
@@ -950,9 +926,35 @@ check_sandbox_prefix:
             return STATUS_BAD_INITIAL_PC;
         }
 
-        if (p_convert_links_again) *p_convert_links_again = TRUE;
+        __try {
+            if (drive) {
 
-        LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+                ULONG len = _DriveLen + 1; /* drive letter */
+
+                // skip any suffix after the drive letter
+                if (File_DriveAddSN) {
+                    WCHAR* ptr = wcschr(*OutTruePath + _DriveLen + 1, L'\\');
+                    if (!ptr) ptr = wcschr(*OutTruePath + _DriveLen + 1, L'\0');
+                    len = (ULONG)(ptr - *OutTruePath);
+                }
+
+                File_GetName_FixTruePrefix(TlsData,
+                    OutTruePath, &length, len,
+                    drive->path, drive->len);
+            }
+            else {
+
+                ULONG len = _DriveLen + 38; /* drive guid*/
+
+                File_GetName_FixTruePrefix(TlsData,
+                    OutTruePath, &length, len,
+                    guid->path, guid->len);
+            }
+        } __finally {
+            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+        }
+
+        if (p_convert_links_again) *p_convert_links_again = TRUE;
 
         goto check_sandbox_prefix;
     }
