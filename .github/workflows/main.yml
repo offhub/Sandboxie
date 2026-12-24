@@ -300,10 +300,9 @@ jobs:
         id: cache-jom
         uses: actions/cache@v6.1.0
         with:
-          path: jom_1_1_4.zip
-          key: jom-1.1.4-${{ runner.os }}
+          path: jom.zip
+          key: jom-${{ runner.os }}
           restore-keys: |
-            jom-1.1.4-
             jom-
           fail-on-cache-miss: false
 
