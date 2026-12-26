@@ -176,7 +176,7 @@ typedef enum _ENCRYPTED_DNS_ERROR_TYPE {
 #define ENCRYPTED_DNS_REENTRANT_MAX_ATTEMPTS  10      // Max re-entrancy wait iterations
 
 // Cache settings
-#define ENCRYPTED_DNS_CACHE_SIZE              64      // Number of cache entries
+#define ENCRYPTED_DNS_CACHE_SIZE              256     // Number of cache entries
 #define ENCRYPTED_DNS_DEFAULT_TTL             300     // Default TTL in seconds (5 min)
 #define ENCRYPTED_DNS_MIN_TTL                 60      // Minimum TTL for fallback responses
 
