@@ -106,6 +106,8 @@ void CNewBoxWizard::showHelp()
         const int version = field("boxVersion").toInt();
         if (!summary || version == 1)
             topics << "UseFileDeleteV2" << "UseRegDeleteV2";
+        if (!summary || version == 2)
+            topics << "UseFileDeleteV3" << "UseRegDeleteV3";
         if (!summary || !field("separateUser").toBool()) topics << "SeparateUserFolders";
         if (!summary || field("useVolumeSN").toBool()) topics << "UseVolumeSerialNumbers";
         if (!summary || field("autoDelete").toBool()) topics << "AutoDelete";
@@ -348,7 +350,11 @@ SB_STATUS CNewBoxWizard::TryToCreateBox()
             // What follows is Sandboxie's; a box of another kind is given what that kind has.
             const bool bSbie = theAPI->GetTarget() == CBoxAPI::eTargetWindows;
 
-            if (bSbie && field("boxVersion").toInt() == 1) {
+            if (bSbie && field("boxVersion").toInt() == 2) {
+                pBox->SetBool("UseFileDeleteV3", true);
+                pBox->SetBool("UseRegDeleteV3", true);
+            }
+            else if (bSbie && field("boxVersion").toInt() == 1) {
                 pBox->SetBool("UseFileDeleteV2", true);
 		    	pBox->SetBool("UseRegDeleteV2", true);
             }
@@ -431,13 +437,14 @@ SB_STATUS CNewBoxWizard::TryToCreateBox()
                 pBox->ImBoxCreate(ImageSize / 1024, Password);
 #endif
 
-            if (bSbie && field("boxVersion").toInt() == 1) {
+            if (bSbie && field("boxVersion").toInt() >= 1) {
                 if (theConf->GetBool("Options/WarnDeleteV2", true)) {
                     bool State = false;
                     CCheckableMessageBox::question(this, "Sandboxie-Plus",
-                        tr("The new sandbox has been created using the new <a href=\"https://sandboxie-plus.com/go.php?to=sbie-delete-v2\">Virtualization Scheme Version 2</a>, if you experience any unexpected issues with this box,"
-                            " please switch to the Virtualization Scheme to Version 1 and report the issue,"
-                            " the option to change this preset can be found in the Box Options in the Box Structure group.")
+                        tr("The new sandbox uses Virtualization Scheme Version %1.<br/><br/>"
+                            "If you encounter unexpected issues, switch to Version 1 in Box Options under Box Structure and report the issue.<br/><br/>"
+                            "<a href=\"https://sandboxie-plus.com/go.php?to=sbie-delete-v2\">Compare Virtualization Schemes V1 and V2</a>")
+                            .arg(field("boxVersion").toInt() + 1)
                         , tr("Don't show this message again."), &State, QDialogButtonBox::Ok, QDialogButtonBox::Ok, QMessageBox::Information);
 
                     if (State)
@@ -910,6 +917,7 @@ CFilesPage::CFilesPage(CControlHelp* help, QWidget *parent)
     QComboBox* pVersion = new QComboBox();
     pVersion->addItem(tr("Version 1"));
 	pVersion->addItem(tr("Version 2"));
+	pVersion->addItem(tr("Version 3"));
     layout->addWidget(pVersion, row++, 2);
     pVersion->setCurrentIndex(theConf->GetInt("BoxDefaults/BoxScheme", 2) - 1); // V2 default
     layout->addItem(new QSpacerItem(40, 20, QSizePolicy::Expanding, QSizePolicy::Minimum), 0, 3, 1, 1);
