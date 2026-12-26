@@ -1388,6 +1388,7 @@ ULONG SbieIniServer::RefreshConf()
     status = m_pSbieIni->SaveIni(IniPath);
     if (!NT_SUCCESS(status)) {
         SbieApi_LogEx(m_session_id, 2322, L"[99 / 0x%08X]", status);
+        goto finish;
     }
 
     //
