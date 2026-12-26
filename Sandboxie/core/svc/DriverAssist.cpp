@@ -36,6 +36,8 @@
 #include "core/drv/api_defs.h"
 #include "sbieiniserver.h"
 #include "MountManager.h"
+#include "HistoryPath.h"
+#include "FileStateHistory.h"
 #include "GuiWire.h"
 #include "GuiServer.h"
 
@@ -108,6 +110,7 @@ DriverAssist::DriverAssist()
 
     InitializeCriticalSection(&m_LogMessage_CritSec);
     InitializeCriticalSection(&m_critSecHostInjectedSvcs);
+    HistoryPath_Initialize();
 }
 
 DriverAssist::~DriverAssist()
@@ -124,6 +127,7 @@ DriverAssist::~DriverAssist()
     DeleteCriticalSection(&m_HiveRegistrationLock);
     DeleteCriticalSection(&m_HiveMessagesLock);
     DeleteCriticalSection(&m_HiveRootLocksLock);
+	HistoryPath_Shutdown();
 	DeleteCriticalSection(&m_LogMessage_CritSec);
 	DeleteCriticalSection(&m_critSecHostInjectedSvcs);
 }
@@ -306,7 +310,7 @@ void DriverAssist::ShutdownPortAndThreads()
     EnterCriticalSection(&m_HiveCallbacksLock);
     LeaveCriticalSection(&m_HiveCallbacksLock);
 
-    // Hive callbacks no longer outlive MountManager state.
+    // Hive callbacks no longer outlive HistoryPath or MountManager state.
     // Never terminate a worker while it owns a driver root reservation.
     if (m_HiveThread) {
         SetEvent(m_HiveStop);
@@ -907,7 +911,7 @@ DWORD WINAPI DriverAssist::UnloadUntrackedHiveWorker(void* param)
             _wcsicmp(fileRoot, fileRootNow) || wcslen(fileRootNow) + _countof(L"\\RegHive") > _countof(fileRootNow))
         return ERROR_INVALID_DATA;
 
-    // Never apply, discard or manufacture mount registrations for an
+    // Never apply, discard or manufacture history registrations for an
     // untracked hive. A pending publication makes the operation ambiguous.
     bool pending = false;
     EnterCriticalSection(&self->m_HiveRegistrationLock);
@@ -929,14 +933,14 @@ DWORD WINAPI DriverAssist::UnloadUntrackedHiveWorker(void* param)
     if (wcscat_s(fileRootNow, L"\\RegHive") || CheckHiveBackingPath(rootNow, fileRootNow) != 0)
         return ERROR_INVALID_DATA;
     // One ordinary attempt only. Do not force-close handles or reuse the
-    // tracked recovery worker's container finalization.
+    // tracked recovery worker's history and container finalization.
     return NtUnloadKey(&attributes) == 0 ? ERROR_SUCCESS : ERROR_BUSY;
 }
 
 bool DriverAssist::ApplyHiveRegistrations(const WCHAR* root, bool allowRetry)
 {
     // Caller owns the root guard. Taking this gate after CLAIM (or before
-    // legacy cleanup) also waits for capture to finish publishing.
+    // legacy history preparation) also waits for capture to finish publishing.
     std::vector<HiveRegistration> registrations;
     EnterCriticalSection(&m_HiveRegistrationLock);
     for (auto it = m_HiveRegistrations.begin(); it != m_HiveRegistrations.end();) {
@@ -964,6 +968,7 @@ bool DriverAssist::ApplyHiveRegistrations(const WCHAR* root, bool allowRetry)
             std::wstring hivePath = registration.fileRoot + L"\\RegHive";
             rc = CheckHiveBackingPath(registration.regRoot.c_str(), hivePath.c_str());
             if (rc == 0) {
+                HistoryPath_Remember(registration.fileRoot.c_str(), registration.regRoot.c_str());
                 MountManager::GetInstance()->LockBoxRoot(
                     registration.regRoot.c_str(), registration.session_id);
             }
@@ -1000,7 +1005,7 @@ void DriverAssist::HiveMounted(void *_msg)
     HiveRootLock::Guard rootGuard;
     HiveRegistration registration;
     // Keep successful PID capture and owned publication indivisible to the
-    // cleanup barrier. No root waits or registry I/O under this gate.
+    // cleanup barrier. No root waits or registry/history I/O under this gate.
     EnterCriticalSection(&m_HiveRegistrationLock);
     bool publicationLocked = true;
     if (!NT_SUCCESS(SbieApi_QueryProcessPath((HANDLE)msg->process_id, NULL, NULL, NULL, &file_len, &reg_len, NULL))) {
@@ -1345,7 +1350,7 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
         NULL, &processCount);
     if (query != 0 || processCount != 0) {
         // Start.exe can exit before its child has acquired a hive reference.
-        // Defer without spending an unload-failure retry.
+        // Defer without spending an unload-failure retry or touching history.
         info.result = STATUS_PENDING;
         return false;
     }
@@ -1357,6 +1362,7 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
     RtlInitUnicodeString(&root, info.root);
     InitializeObjectAttributes(&attributes, &root, OBJ_CASE_INSENSITIVE, NULL, NULL);
     LONG rc = NtOpenKey(&key, KEY_READ, &attributes);
+    bool hadHive = rc == 0;
 
     if (rc == STATUS_OBJECT_NAME_NOT_FOUND || rc == STATUS_OBJECT_PATH_NOT_FOUND)
         rc = 0;
@@ -1387,13 +1393,17 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
     }
 
     if (rc == 0) {
+        if (hadHive && info.recovery != HIVE_RECOVERY_STALE) {
+            FileStateHistory_Capture(info.boxname, info.root);
+        }
         MountManager::GetInstance()->ReleaseBoxRoot(info.root, false, info.session_id);
+        HistoryPath_Forget(info.root);
     }
     else {
         if (!unloadAttempted || rc != STATUS_CANNOT_DELETE)
             SbieApi_LogEx(info.session_id, 2208, L"[%08X] %S", rc, info.root);
     }
-    // Keep the root reserved until container bookkeeping is finished.
+    // Keep the root reserved until history/container bookkeeping is finished.
     info.result = rc;
     return unloadAttempted && rc == STATUS_CANNOT_DELETE;
 }
@@ -1508,6 +1518,8 @@ void DriverAssist::UnmountHive(void *_msg)
         }
 
         if (rc == 0) {
+
+            FileStateHistory_Capture(msg->boxname, root_path);
 
             //
             // unmount box container if present

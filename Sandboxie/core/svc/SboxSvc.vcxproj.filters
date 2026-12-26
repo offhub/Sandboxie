@@ -23,6 +23,12 @@
     <ClCompile Include="DriverAssistStart.cpp">
       <Filter>DriverAssist</Filter>
     </ClCompile>
+    <ClCompile Include="HistoryPath.cpp">
+      <Filter>DriverAssist</Filter>
+    </ClCompile>
+    <ClCompile Include="FileStateHistory.cpp">
+      <Filter>DriverAssist</Filter>
+    </ClCompile>
     <ClCompile Include="pipeserver.cpp" />
     <ClCompile Include="proxyhandle.cpp" />
     <ClCompile Include="GuiServer.cpp">
@@ -101,6 +107,12 @@
     <ClInclude Include="misc.h" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="DriverAssist.h">
+      <Filter>DriverAssist</Filter>
+    </ClInclude>
+    <ClInclude Include="HistoryPath.h">
+      <Filter>DriverAssist</Filter>
+    </ClInclude>
+    <ClInclude Include="FileStateHistory.h">
       <Filter>DriverAssist</Filter>
     </ClInclude>
     <ClInclude Include="proxyhandle.h" />
