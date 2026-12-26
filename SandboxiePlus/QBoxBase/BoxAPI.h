@@ -161,6 +161,7 @@ public:
 	// Have the backend read the certificate again.
 	virtual SB_STATUS		ReloadCert();
 	virtual void			CommitIniChanges();
+	SB_STATUS				CommitIniChangesEx();
 	virtual QString			SbieIniGet(const QString& Section, const QString& Setting, quint32 Index = 0, qint32* ErrCode = NULL, quint32* pType = NULL);
 	virtual QString			SbieIniGet2(const QString& Section, const QString& Setting, quint32 Index = 0, bool bWithGlobal = false, bool bNoExpand = true, bool withTemplates = false);
 	virtual QString			SbieIniGetEx(const QString& Section, const QString& Setting);

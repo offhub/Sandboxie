@@ -206,6 +206,42 @@ SB_STATUS CSbieIni::UpdateTextList(const QString &Setting, const QStringList& Li
 	return SB_OK;
 }
 
+SB_STATUS CSbieIni::RestoreTextList(const QString& setting, const QStringList& values)
+{
+	// Driver reads still expose the old list while service refresh is deferred.
+	SB_STATUS status = DelValue(setting);
+	if (!status)
+		return status;
+	for (const QString& value : values) {
+		status = AppendText(setting, value);
+		if (!status)
+			return status;
+	}
+	return SB_OK;
+}
+
+void CSbieIni::CollectTemplateNames(const QSharedPointer<CSbieIni>& pIni,
+	QMap<QString, QString>& names)
+{
+	if (pIni.isNull())
+		return;
+
+	QStringList pending = pIni->GetTextList("Template",
+		pIni->GetName().startsWith("Template_", Qt::CaseInsensitive));
+	for (int index = 0; index < pending.size(); ++index) {
+		QString name = pending[index].trimmed();
+		if (name.startsWith("Template_", Qt::CaseInsensitive))
+			name = name.mid(9);
+		if (name.isEmpty() || names.contains(name.toLower()))
+			continue;
+		names.insert(name.toLower(), name);
+
+		// Follow configured references, visiting each template only once.
+		CSbieIni referencedTemplate("Template_" + name, pIni->GetAPI());
+		pending.append(referencedTemplate.GetTextList("Template", true));
+	}
+}
+
 QStringList CSbieIni::GetTemplates() const
 {
 	QStringList Templates;

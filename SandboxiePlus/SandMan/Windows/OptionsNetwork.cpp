@@ -32,6 +32,7 @@ void COptionsWindow::CreateNetwork()
 
 	connect(ui.btnAddDns, SIGNAL(clicked(bool)), this, SLOT(OnAddDnsFilter()));
 	connect(ui.btnDelDns, SIGNAL(clicked(bool)), this, SLOT(OnDelDnsFilter()));
+	connect(ui.btnManageDns, SIGNAL(clicked(bool)), this, SLOT(OnManageDns()));
 	if (IsSbieTarget())
 		ui.treeDns->setItemDelegateForColumn(0, new ProgramsDelegate(this, ui.treeDns, -1, this));
 	else {

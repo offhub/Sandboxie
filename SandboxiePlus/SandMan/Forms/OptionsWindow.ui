@@ -4325,6 +4325,13 @@ The process match level has a higher priority than the specificity and describes
                  </property>
                 </widget>
                </item>
+               <item row="4" column="1">
+                <widget class="QPushButton" name="btnManageDns">
+                 <property name="text">
+                  <string>Manage DNS Settings...</string>
+                 </property>
+                </widget>
+               </item>
               </layout>
              </item>
             </layout>
@@ -6899,6 +6906,7 @@ Please note that this values are currently user specific and saved globally for 
   <tabstop>treeDns</tabstop>
   <tabstop>btnAddDns</tabstop>
   <tabstop>btnDelDns</tabstop>
+  <tabstop>btnManageDns</tabstop>
   <tabstop>treeProxy</tabstop>
   <tabstop>btnAddProxy</tabstop>
   <tabstop>btnTestProxy</tabstop>

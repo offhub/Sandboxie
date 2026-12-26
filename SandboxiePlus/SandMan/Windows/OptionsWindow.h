@@ -147,6 +147,7 @@ private slots:
 
 	void OnAddDnsFilter();
 	void OnDelDnsFilter();
+	void OnManageDns();
 	void OnDnsFilterChanged(QTreeWidgetItem * pItem, int Column) { m_DnsFilterChanged = true; OnOptChanged(); }
 
 	void OnNetProxyItemDoubleClicked(QTreeWidgetItem* pItem, int Column);

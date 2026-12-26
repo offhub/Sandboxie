@@ -1896,6 +1896,7 @@ bool COptionsWindow::SaveIniSection()
 #include "OptionsGeneral.cpp"
 #include "OptionsGrouping.cpp"
 #include "OptionsNetwork.cpp"
+#include "OptionsDnsManager.cpp"
 #include "OptionsRecovery.cpp"
 #include "OptionsStart.cpp"
 #include "OptionsStop.cpp"

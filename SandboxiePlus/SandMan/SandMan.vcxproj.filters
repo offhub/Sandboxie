@@ -141,6 +141,9 @@
     <ClCompile Include="Windows\OptionsNetwork.cpp">
       <Filter>Windows</Filter>
     </ClCompile>
+    <ClCompile Include="Windows\OptionsDnsManager.cpp">
+      <Filter>Windows</Filter>
+    </ClCompile>
     <ClCompile Include="Windows\OptionsRecovery.cpp">
       <Filter>Windows</Filter>
     </ClCompile>
