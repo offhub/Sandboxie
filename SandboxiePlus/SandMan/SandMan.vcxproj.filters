@@ -216,6 +216,9 @@
     <ClCompile Include="Windows\BoxImageWindow.cpp">
       <Filter>Windows</Filter>
     </ClCompile>
+    <ClCompile Include="Wizards\CleanupApplications.cpp">
+      <Filter>Wizards</Filter>
+    </ClCompile>
     <ClCompile Include="Wizards\BoxAssistant.cpp">
       <Filter>Wizards</Filter>
     </ClCompile>

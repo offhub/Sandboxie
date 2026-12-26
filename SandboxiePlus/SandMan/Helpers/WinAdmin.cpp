@@ -30,8 +30,9 @@ int RunElevated(const std::wstring& Params, bool bGetCode)
 	return RunElevated(std::wstring(szPath), Params, bGetCode ? 10000 : 0);
 }
 
-int RunElevated(const std::wstring& binaryPath, const std::wstring& Params, quint32 uTimeOut)
+int StartElevated(const std::wstring& binaryPath, const std::wstring& Params, void*& process)
 {
+	process = nullptr;
 	SHELLEXECUTEINFOW sei = { sizeof(sei) };
 	sei.fMask = SEE_MASK_NOCLOSEPROCESS;
 	sei.lpVerb = L"runas";
@@ -47,18 +48,25 @@ int RunElevated(const std::wstring& binaryPath, const std::wstring& Params, quin
 			return -102; // The user refused to allow privileges elevation.
 		return -101;
 	}
-	else
+	process = sei.hProcess;
+	return 0;
+}
+
+int RunElevated(const std::wstring& binaryPath, const std::wstring& Params, quint32 uTimeOut)
+{
+	HANDLE process;
+	int result = StartElevated(binaryPath, Params, process);
+	if (result)
+		return result;
+	DWORD ExitCode = 0;
+	BOOL success = TRUE;
+	if (uTimeOut)
 	{
-		DWORD ExitCode = 0;
-		BOOL success = TRUE;
-		if (uTimeOut)
-		{
-			WaitForSingleObject(sei.hProcess, uTimeOut);
-			success = GetExitCodeProcess(sei.hProcess, &ExitCode);
-		}
-		CloseHandle(sei.hProcess);
-		return success ? ExitCode : STATUS_PENDING;
+		WaitForSingleObject(process, uTimeOut);
+		success = GetExitCodeProcess(process, &ExitCode);
 	}
+	CloseHandle(process);
+	return success ? ExitCode : STATUS_PENDING;
 }
 
 int RestartElevated(int &argc, char **argv)

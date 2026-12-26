@@ -1,17 +1,33 @@
 #pragma once
 
 #include <QWizard>
+#include <functional>
 #include "SbiePlusAPI.h"
 
 QT_BEGIN_NAMESPACE
 class QCheckBox;
 class QToolButton;
+class QComboBox;
+class QPushButton;
 class QLabel;
 class QLineEdit;
 class QRadioButton;
 class QButtonGroup;
 class QListWidget;
 QT_END_NAMESPACE
+
+#ifdef _WIN32
+// A diagnostic connection must not drain the manager's session log or trace buffer.
+class CHiveQueryAPI final : public CSbieAPI
+{
+public:
+    ~CHiveQueryAPI() override { Disconnect(); }
+
+protected:
+    bool GetLog() override { return false; }
+    bool GetMonitor() override { return false; }
+};
+#endif
 
 class CWizardEngine;
 
@@ -21,9 +37,17 @@ class CBoxAssistant : public QWizard
     Q_OBJECT
 
 public:
-    enum { Page_Begin, Page_Group, Page_List, Page_Run, Page_Submit, Page_Complete, Page_Next };
+    enum { Page_Begin, Page_Group, Page_List, Page_Run, Page_Submit, Page_Complete, Page_Cleanup, Page_Next };
 
-    CBoxAssistant(QWidget *parent = nullptr);
+    CBoxAssistant(QWidget *parent = nullptr, bool diagnosticsOnly = false);
+    void ShowCleanup(const QString& report, const QVariantList& args, const QString& boxHint = QString(), quint32 messageId = 0);
+    static int RunCloseApplicationHelper(const QByteArray& name, const QByteArray& resource, const QByteArray& fingerprint);
+    static void ShowStaleHives(QWidget* parent);
+    static void ShowBoxHive(QWidget* parent, const CSandBoxPtr& box);
+    static void StartCleanupHelper(QWidget* parent, const QString& params, const std::function<void(quint32)>& done,
+        bool reportCancellation = false);
+    static QPushButton* CreateBlockingApplicationsButton(QWizardPage* page, const QVariantList& args, QComboBox* boxes);
+    static int RunHiveRetryHelper(const QByteArray& name, const QByteArray& fingerprint);
     ~CBoxAssistant();
 
     static QVariantMap FindMessageIssue(quint32 MsgCode);
@@ -75,6 +99,7 @@ protected:
     QVariantMap m_Params;
 
 private:
+    void ShowNativeCleanup(const QString& report, const QVariantList& args, const QString& boxHint);
     QList<QVariantMap> m_IssueStack;
 
     CWizardEngine* m_pEngine;

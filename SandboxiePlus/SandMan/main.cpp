@@ -12,6 +12,7 @@
 #endif
 #include "./Windows/SettingsWindow.h"
 #include "./Wizards/SetupWizard.h"
+#include "./Wizards/BoxAssistant.h"
 #include "./Helpers/WinAdmin.h"
 #ifdef _WIN32
 #include "./Helpers/MiniDumpFilter.h"
@@ -43,6 +44,25 @@ int main(int argc, char *argv[])
 	}
 #endif
 
+#ifdef _WIN32
+	// One-shot elevated action. Do not load Manager settings, claim the
+	// interactive queue or forward these arguments to the existing instance.
+	if (argc > 1 && strcmp(argv[1], "-close-cleanup-window") == 0) {
+		if (argc != 5 || GetModuleHandleW(L"SbieDll.dll") || !IsElevated())
+			return ERROR_ACCESS_DENIED;
+		const QByteArray name(argv[2]), resource(argv[3]), fingerprint(argv[4]);
+		QCoreApplication helper(argc, argv);
+		return CBoxAssistant::RunCloseApplicationHelper(name, resource, fingerprint);
+	}
+	if (argc > 1 && strcmp(argv[1], "-retry-hive") == 0) {
+		if (argc != 4 || GetModuleHandleW(L"SbieDll.dll") || !IsElevated())
+			return ERROR_ACCESS_DENIED;
+		const QByteArray name(argv[2]), fingerprint(argv[3]);
+		QCoreApplication helper(argc, argv);
+		return CBoxAssistant::RunHiveRetryHelper(name, fingerprint);
+	}
+
+#endif
 	srand(QDateTime::currentDateTimeUtc().toSecsSinceEpoch());
 
 #ifdef _WIN32

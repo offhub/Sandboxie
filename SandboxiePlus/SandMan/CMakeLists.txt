@@ -170,6 +170,7 @@ add_executable(SandMan WIN32
 # What only Windows has
 if(WIN32)
     target_sources(SandMan PRIVATE
+        Wizards/CleanupApplications.cpp
         SbiePlusAPI_win.cpp
         ../../SandboxieTools/Common/verify.c
         Models/NtObjectModel.cpp

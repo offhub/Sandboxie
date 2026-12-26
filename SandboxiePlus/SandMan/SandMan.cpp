@@ -79,6 +79,12 @@ enum { MessageContextRole = Qt::UserRole + 2 };
 bool CanTroubleshoot(const CSandMan::SSbieMsg& msg)
 {
 	const quint32 id = msg.MsgCode & 0xFFFF;
+	if (!msg.CleanupArgs.isEmpty())
+		return true;
+#ifdef _WIN32
+	if (id == 2208 || id == 1241)
+		return true;
+#endif
 	if (!id || !theGUI->GetScripts())
 		return false;
 	theGUI->GetScripts()->PrepareMessageIssues();
@@ -1087,6 +1093,13 @@ void CSandMan::CreateHelpMenu(bool bAdvanced)
 		//}
 		m_pContribution = m_pMenuHelp->addAction(CSandMan::GetIcon("Support"), tr("Contribute to Sandboxie-Plus"), this, SLOT(OnHelp()));
 		m_pBoxAssistant = m_pMenuHelp->addAction(CSandMan::GetIcon("FirstAid"), tr("Troubleshooting Wizard"), this, SLOT(OnBoxAssistant()));
+#ifdef _WIN32
+		m_pMenuHelp->addAction(GetIcon("RegEdit"), tr("Review Stale Registry Hives..."), this,
+			[this]() { CBoxAssistant::ShowStaleHives(this); });
+#endif
+		m_pLastCleanup = m_pMenuHelp->addAction(GetIcon("FirstAid"), tr("Troubleshoot Last Cleanup Error"), this,
+			[this]() { ShowCleanupAssistant(m_LastCleanupReport, m_LastCleanupArgs); });
+		m_pLastCleanup->setVisible(!m_LastCleanupReport.isEmpty());
 		m_pMcpHelp = m_pMenuHelp->addAction(CSandMan::GetIcon("ChatBot"),
 			tr("Troubleshoot with an AI Agent"), this, SLOT(OnMcpHelp()));
 		m_pMcpHelp->setToolTip(tr("Set up an AI agent to look at a sandbox with you - which "
@@ -3363,6 +3376,8 @@ SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, boo
 
 		Ret = Status;
 		if (Status.GetStatus() == OP_ASYNC) {
+			if (Mode == eAuto)
+				m_AutoCleanup.insert(Status.GetValue().data());
 			Ret = AddAsyncOp(Status.GetValue(), true, tr("Auto Deleting %1 Content").arg(GetBoxDisplayName(pBox)));
 			OnBoxCleaned(qobject_cast<CSandBoxPlus*>(pBox.data()));
 		}
@@ -4666,7 +4681,7 @@ void CSandMan::OnFlushMessageLog()
 void CSandMan::AddLogMessageNow(const SSbieMsg& msg, const QString& Message, const QString& Link, int Count)
 {
 	QString TextMessage = Message;
-	if (msg.Kind == SSbieMsg::eNotice) {
+	if (msg.Kind == SSbieMsg::eNotice && msg.CleanupArgs.isEmpty()) {
 		static const QRegularExpression tags("<[^>]*>");
 		TextMessage.remove(tags);
 	}
@@ -4834,7 +4849,9 @@ void CSandMan::ShowMessageDetails(QTreeWidgetItem* item)
 
 void CSandMan::TroubleshootMessage(const SSbieMsg& msg)
 {
-	if (CanTroubleshoot(msg))
+	if (!msg.CleanupArgs.isEmpty())
+		ShowCleanupAssistant(msg.MsgData.value(0), msg.CleanupArgs);
+	else if (CanTroubleshoot(msg))
 		ShowMessageAssistant(msg.MsgCode, msg.MsgData, msg.ProcessName, msg.BoxName);
 }
 
@@ -4988,8 +5005,12 @@ QString CSandMan::MakeSbieMsgLink(quint32 MsgCode, const QStringList& MsgData, Q
 	QUrl Url("https://sandboxie-plus.com/go.php");
 	QUrlQuery Query;
 	Query.addQueryItem("to", "sbie-sbie" + QString::number(MsgCode & 0xFFFF));
-	for (int i = 1; i < MsgData.size(); i++)
+	// Keep the SBIE1241 sandbox hint local, out of the documentation URL.
+	for (int i = 1; i < MsgData.size(); i++) {
+		if ((MsgCode & 0xFFFF) == 1241 && i == 2)
+			continue;
 		Query.addQueryItem("data" + QString::number(i), MsgData[i]);
+	}
 	if(!ProcessName.isEmpty() && ProcessName.left(4) != "PID:")
 		Query.addQueryItem("process", ProcessName);
 	Url.setQuery(Query);
@@ -5088,6 +5109,31 @@ void CSandMan::OnLogSbieMessage(quint32 MsgCode, const QStringList& MsgData, qui
 		return;
 	}
 #endif
+
+	if ((MsgCode & 0xFFFF) == 1241 && BoxName.isEmpty())
+		BoxName = MsgData.value(2);
+
+	// SBIE2208 from the service can carry a registry root instead of a boxed PID.
+	// Only an exact, unique root is useful as a selection hint, never as authorization.
+	if ((MsgCode & 0xFFFF) == 2208 && BoxName.isEmpty()) {
+		static const QRegularExpression failure("^\\[[0-9A-Fa-f]{8}\\] (.+)$");
+		QString root = failure.match(MsgData.value(1)).captured(1);
+		const int owners = root.indexOf(" [Open handles: ");
+		if (owners >= 0)
+			root.truncate(owners);
+		if (!root.isEmpty()) {
+			const auto boxes = theAPI->GetAllBoxes();
+			for (const auto& box : boxes) {
+				if (box->GetRegRoot().compare(root, Qt::CaseInsensitive) != 0)
+					continue;
+				if (!BoxName.isEmpty()) {
+					BoxName.clear();
+					break;
+				}
+				BoxName = box->GetName();
+			}
+		}
+	}
 
 	const SSbieMsg message{ QDateTime::currentDateTime(), MsgCode, MsgData, ProcessName, BoxName, SSbieMsg::eSbieMessage };
 	AppendMessageLog(message);
@@ -5840,6 +5886,10 @@ void CSandMan::OnCleanUp()
 {
 	if (sender() == m_pCleanUpMsgLog || sender() == m_pCleanUpButton) {
 		m_MessageLog.clear();
+		m_LastCleanupReport.clear();
+		m_LastCleanupArgs.clear();
+		if (m_pLastCleanup)
+			m_pLastCleanup->setVisible(false);
 		m_PendingMessageLog.clear();
 		m_MessageLogPlainItemModeUntil = 0;
 		m_MessageLogFlushPending = false;
@@ -6339,9 +6389,10 @@ void CSandMan::OnAsyncFinished(CSbieProgress* pSender)
 		return;
 	disconnect(pProgress.data() , SIGNAL(Finished()), this, SLOT(OnAsyncFinished()));
 
+	const bool autoCleanup = m_AutoCleanup.remove(pSender) != 0;
 	SB_STATUS Status = pProgress->GetStatus();
 	if(Status.IsError())
-		CheckResults(QList<SB_STATUS>() << Status, Pair.second.data());
+		CheckResults(QList<SB_STATUS>() << Status, Pair.second.data(), autoCleanup && Status.GetMsgCode() == SB_DeleteError);
 
 	if (m_pAsyncProgress.isEmpty()) {
 		if(m_pProgressModal)
@@ -6366,6 +6417,88 @@ void CSandMan::OnCancelAsync()
 	foreach(auto Pair, m_pAsyncProgress)
 		Pair.first->Cancel();
 }
+
+static QString FormatHandleOwners(const QVariantMap& owners)
+{
+	QStringList processes;
+	for (auto it = owners.cbegin(); it != owners.cend(); ++it) {
+		const QString name = it.key() == "4" ? QStringLiteral("System") : it.value().toString();
+		processes << (name.isEmpty() ? CSandMan::tr("PID %1").arg(it.key()) : CSandMan::tr("%1 (PID %2)").arg(name, it.key()));
+	}
+	return processes.join(", ");
+}
+
+#ifdef _WIN32
+static bool HivePathsDifferOnlyByDeviceNumber(const CSbieAPI::SHivePaths& paths, const QRegularExpression& device)
+{
+	// This compares path spelling only. A device number does not identify the mounted file.
+	const auto mounted = device.match(paths.mounted);
+	const auto expected = device.match(paths.expected);
+	return mounted.hasMatch() && expected.hasMatch() && mounted.captured(1) != expected.captured(1)
+		&& expected.capturedLength() < paths.expected.size()
+		&& paths.mounted.mid(mounted.capturedLength()) == paths.expected.mid(expected.capturedLength());
+}
+
+QString CSandMan::FormatHiveDiagnostics(const QString& boxName, const QString& regRoot, const QString& fileRoot, const QString& fileOwners, QVariantMap* diagnostics, CSbieAPI::SHiveAction* retry)
+{
+	QString Message;
+	QVariantMap registryOwners;
+	CSbieAPI::SHivePaths paths;
+	CSbieAPI::EHiveProbe probe = CSbieAPI::eProbeUnknown;
+	auto state = CSbieAPI::eHiveUnknown;
+	if (theAPI && theAPI->IsConnected()) {
+		state = retry ? theAPI->QueryBoxHiveAction(boxName, regRoot, fileRoot, &registryOwners, *retry, &probe, paths)
+			: theAPI->QueryBoxHiveState(boxName, regRoot, fileRoot, &registryOwners, nullptr, &probe, paths);
+	}
+	if (diagnostics) {
+		diagnostics->insert("restricted", probe == CSbieAPI::eProbeRestricted);
+		diagnostics->insert("probeBusy", probe == CSbieAPI::eProbeBusy);
+		diagnostics->insert("canRetry", retry && retry->cookie != 0);
+		diagnostics->insert("canUnload", retry && retry->IsUntracked());
+		diagnostics->insert("tracked", state == CSbieAPI::eHiveTracked);
+		diagnostics->insert("active", state == CSbieAPI::eHiveActive);
+		diagnostics->insert("busy", state == CSbieAPI::eHiveBusy);
+		diagnostics->insert("stopped", state == CSbieAPI::eHiveRecoveryStopped);
+		diagnostics->insert("untracked", state == CSbieAPI::eHiveUntracked);
+		diagnostics->insert("differentPath", state == CSbieAPI::eHiveDifferentPath);
+		diagnostics->insert("hasRegistryOwners", !registryOwners.isEmpty());
+	}
+	switch (state) {
+	case CSbieAPI::eHiveActive:          Message = tr("The sandbox registry hive is mounted and in use."); break;
+	case CSbieAPI::eHiveBusy:            Message = tr("A registry hive operation is in progress for this sandbox."); break;
+	case CSbieAPI::eHiveRecoveryStopped: Message = tr("The sandbox registry hive is still mounted. Automatic unload retries have stopped."); break;
+	case CSbieAPI::eHiveTracked:         Message = tr("The sandbox registry hive is mounted and tracked by the driver."); break;
+	case CSbieAPI::eHiveUntracked:       Message = tr("The sandbox registry hive is mounted but not tracked by the current driver."); break;
+	case CSbieAPI::eHiveDifferentPath: {
+		static const QRegularExpression volume("^\\\\Device\\\\HarddiskVolume([1-9][0-9]*)\\\\", QRegularExpression::CaseInsensitiveOption);
+		static const QRegularExpression imDisk("^\\\\Device\\\\ImDisk(0|[1-9][0-9]*)\\\\", QRegularExpression::CaseInsensitiveOption);
+		if (retry && retry->cookie)
+			Message = tr("The driver still tracks the mounted hive at its original path. Automatic unload retries have stopped. You can request one more attempt.");
+		else if (HivePathsDifferOnlyByDeviceNumber(paths, volume))
+			Message = tr("Only the volume number differs between the hive paths. This can happen after reconnecting a drive. Check that the original drive is connected.");
+		else if (HivePathsDifferOnlyByDeviceNumber(paths, imDisk))
+			Message = tr("Only the ImDisk device number differs between the hive paths. This can happen after remounting a virtual disk. Check that the original virtual disk is mounted.");
+		else
+			Message = tr("The mounted registry hive path differs from the expected path. Check the sandbox location and compare both paths before retrying cleanup.");
+		break;
+	}
+	default: break;
+	}
+	if (!fileOwners.isEmpty()) {
+		if (!Message.isEmpty())
+			Message += "\n";
+		Message += tr("Open file handles: %1").arg(fileOwners);
+	}
+	if (!registryOwners.isEmpty())
+		Message += "\n" + tr("Open registry handles: %1").arg(FormatHandleOwners(registryOwners));
+	if (diagnostics && state == CSbieAPI::eHiveDifferentPath)
+		Message += "\n" + tr("Registry root: %1\nMounted hive path: %2\nExpected hive path: %3").arg(regRoot, paths.mounted, paths.expected);
+	else if (diagnostics && !Message.isEmpty())
+		Message += "\n" + tr("Registry root: %1\nExpected hive file: %2\\RegHive").arg(regRoot, QDir::toNativeSeparators(fileRoot));
+	return Message;
+}
+
+#endif
 
 QString CSandMan::FormatError(const SB_STATUS& Error)
 {
@@ -6394,7 +6527,23 @@ QString CSandMan::FormatError(const SB_STATUS& Error)
 	case SB_FailedKillAll:	Message = tr("Failed to terminate all processes"); break;
 	case SB_DeleteProtect:	Message = tr("Delete protection is enabled for the sandbox"); break;
 	case SB_DeleteNotEmpty:	Message = tr("All sandbox processes must be stopped before the box content can be deleted"); break;
-	case SB_DeleteError:	Message = tr("Error deleting sandbox folder: %1"); break;
+	case SB_DeleteError: {
+		const QVariantList args = Error.GetArgs();
+		Message = tr("Error deleting sandbox file or folder: %1 (NTSTATUS: 0x%2)").arg(
+			args.value(0).toString(), QString::number((quint32)Error.GetStatus(), 16).rightJustified(8, '0').toUpper());
+		const QString files = FormatHandleOwners(args.value(1).toMap());
+#ifdef _WIN32
+		if (args.size() >= 5) {
+			const QString hive = FormatHiveDiagnostics(args.at(2).toString(), args.at(3).toString(), args.at(4).toString(), files);
+			if (!hive.isEmpty())
+				Message += "\n" + hive;
+		}
+		else
+#endif
+		if (!files.isEmpty())
+			Message += "\n" + tr("Open handles: %1").arg(files);
+		return Message;
+	}
 	case SB_RemNotStopped:	Message = tr("All processes in a sandbox must be stopped before it can be renamed."); break;
 	//case SB_RemNotEmpty:	Message = tr("A sandbox must be emptied before it can be renamed."); break;
 	case SB_DelNotEmpty:	Message = tr("A sandbox must be emptied before it can be deleted."); break;
@@ -6440,17 +6589,69 @@ QString CSandMan::FormatError(const SB_STATUS& Error)
 	return Message;
 }
 
+void CSandMan::ShowCleanupAssistant(const QString& report, const QVariantList& args)
+{
+	if (report.isEmpty())
+		return;
+	CBoxAssistant* wizard = new CBoxAssistant(this, true);
+	wizard->setAttribute(Qt::WA_DeleteOnClose);
+	wizard->ShowCleanup(report, args);
+	SafeShow(wizard);
+}
+
 void CSandMan::CheckResults(QList<SB_STATUS> Results, QWidget* pParent, bool bAsync)
 {
 	QStringList Errors;
-	for (QList<SB_STATUS>::iterator I = Results.begin(); I != Results.end(); ++I) {
-		if (I->IsError() && I->GetStatus() != OP_CANCELED)
-			Errors.append(FormatError(*I));
+	int cleanup = -1;
+	QMap<int, QVariantList> cleanupArgs;
+	for (const SB_STATUS& result : Results) {
+		if (!result.IsError() || result.GetStatus() == OP_CANCELED)
+			continue;
+		Errors.append(FormatError(result));
+		if (result.GetMsgCode() == SB_DeleteError && !result.GetArgs().isEmpty()) {
+			cleanup = Errors.size() - 1;
+			m_LastCleanupReport = Errors.last();
+			m_LastCleanupArgs = result.GetArgs();
+			cleanupArgs.insert(cleanup, m_LastCleanupArgs);
+			if (m_pLastCleanup)
+				m_pLastCleanup->setVisible(true);
+		}
 	}
 
-	if (bAsync) {
-		foreach(const QString &Error, Errors)
-			theGUI->OnLogMessage(Error, true);
+	for (int i = 0; i < Errors.size(); ++i) {
+		const auto args = cleanupArgs.value(i);
+		if (args.isEmpty()) {
+			if (bAsync)
+				OnLogMessage(Errors.at(i), true);
+			continue;
+		}
+		const QString box = args.size() >= 5 ? args.at(2).toString() : QString();
+		AppendMessageLog(SSbieMsg{ QDateTime::currentDateTime(), 0, QStringList() << Errors.at(i),
+			QString(), box, SSbieMsg::eNotice, args });
+		if (bAsync) {
+			QString notice = Errors.at(i);
+			if (i == cleanup && m_pLastCleanup)
+				notice += "\n" + tr("For details, choose Help > Troubleshoot Last Cleanup Error.");
+			statusBar()->showMessage(notice);
+			m_pTrayIcon->showMessage("Sandboxie-Plus", notice);
+		}
+	}
+	if (bAsync)
+		return;
+	if (Errors.count() == 1 && cleanup == 0) {
+		const QVariantList args = m_LastCleanupArgs;
+		const QString report = Errors.first();
+		QMessageBox dialog(QMessageBox::Warning, tr("Sandboxie-Plus - Error"), QString(),
+			QMessageBox::Close, pParent ? pParent : this);
+		dialog.setTextFormat(Qt::PlainText);
+		dialog.setText(report);
+		QPushButton* troubleshoot = dialog.addButton(tr("Troubleshoot..."), QMessageBox::ActionRole);
+		dialog.setDefaultButton(QMessageBox::Close);
+		dialog.exec();
+		if (dialog.clickedButton() == troubleshoot) {
+			// Let the modal progress dialog unwind before showing the wizard.
+			QTimer::singleShot(0, this, [this, report, args]() { ShowCleanupAssistant(report, args); });
+		}
 	}
 	else if (Errors.count() == 1)
 		QMessageBox::warning(pParent ? pParent : this, tr("Sandboxie-Plus - Error"), Errors.first());
@@ -6478,8 +6679,17 @@ void CSandMan::TryFix(quint32 MsgCode, const QStringList& MsgData, const QString
 
 void CSandMan::ShowMessageAssistant(quint32 MsgCode, const QStringList& MsgData, const QString& ProcessName, const QString& BoxName)
 {
-	QPointer<CBoxAssistant> pWizard = new CBoxAssistant(this);
-	pWizard->TryFix(MsgCode, MsgData, ProcessName, BoxName);
+	const quint32 id = MsgCode & 0xFFFF;
+#ifdef _WIN32
+	const bool hive = id == 2208 || id == 1241;
+#else
+	const bool hive = false;
+#endif
+	QPointer<CBoxAssistant> pWizard = new CBoxAssistant(this, hive);
+	if (hive)
+		pWizard->ShowCleanup(FormatSbieMessage(MsgCode, MsgData, ProcessName), QVariantList(), BoxName, id);
+	else
+		pWizard->TryFix(MsgCode, MsgData, ProcessName, BoxName);
     pWizard->setAttribute(Qt::WA_DeleteOnClose);
     SafeShow(pWizard);
 	QTimer::singleShot(100, this, [pWizard]() {

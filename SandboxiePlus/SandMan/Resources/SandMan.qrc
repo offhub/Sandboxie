@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file>SandMan.png</file>
+        <file alias="CleanupDiagnostics.js">../Troubleshooting/sbie/CleanupDiagnostics.js</file>
         <file alias="dllIcon32">dll32.png</file>
         <file alias="exeIcon32">exe32.png</file>
         <file>close.png</file>

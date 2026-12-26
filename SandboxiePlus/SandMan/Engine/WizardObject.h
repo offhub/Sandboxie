@@ -1,6 +1,45 @@
 #pragma once
 #include "BoxEngine.h"
 
+// Diagnostics use the wizard query channel, but have no settings, report,
+// system or sandbox mutation objects. The GUI owns the selected box.
+class JCleanupWizard : public QObject
+{
+    Q_OBJECT
+public:
+    JCleanupWizard(CWizardEngine* engine) : QObject(engine->GetEngine()), m_engine(engine) {}
+
+    Q_INVOKABLE int showForm(const QString& text, const QStringList& choices) {
+        return ask("form", text, choices).value("choice", -1).toInt();
+    }
+
+    Q_INVOKABLE bool selectBox(const QString& text) {
+        return ask("select", text).value("selected").toBool();
+    }
+
+    Q_INVOKABLE QVariantMap queryHive() {
+        return ask("hive");
+    }
+
+    Q_INVOKABLE void finish(const QString& text) {
+        ask("finish", text);
+    }
+
+private:
+    QVariantMap ask(const QString& type, const QString& text = QString(), const QStringList& choices = QStringList()) {
+        QMutexLocker lock(&m_engine->m_Mutex);
+        if (!m_engine->TestRunning())
+            return {};
+        m_engine->m_Data = QVariantMap{{"type", type}, {"text", text}, {"choices", choices}};
+        m_engine->SetState(CBoxEngine::eQuery);
+        if (!m_engine->WaitLocked())
+            return {};
+        return m_engine->m_Data;
+    }
+
+    CWizardEngine* m_engine;
+};
+
 class JWizardObject : public QObject
 {
     Q_OBJECT

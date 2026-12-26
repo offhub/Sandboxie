@@ -4,6 +4,8 @@
 bool IsElevated();
 int RunElevated(const std::wstring& Params, bool bGetCode = false);
 int RunElevated(const std::wstring& binaryPath, const std::wstring& Params, quint32 uTimeOut = 0);
+// On success the caller owns the process handle.
+int StartElevated(const std::wstring& binaryPath, const std::wstring& Params, void*& process);
 int RestartElevated(int &argc, char **argv);
 
 bool IsAdminUser(bool OnlyFull = false);

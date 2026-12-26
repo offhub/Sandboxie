@@ -74,10 +74,11 @@ public:
 		QString ProcessName;
 		QString BoxName;
 		EKind Kind = eSbieMessage;
+		QVariantList CleanupArgs;
 
 		bool SameContext(const SSbieMsg& other) const {
 			return Kind == other.Kind && MsgCode == other.MsgCode && MsgData == other.MsgData
-				&& ProcessName == other.ProcessName && BoxName == other.BoxName;
+				&& ProcessName == other.ProcessName && BoxName == other.BoxName && CleanupArgs == other.CleanupArgs;
 		}
 	};
 
@@ -149,6 +150,9 @@ public:
 
 	SB_STATUS			AddAsyncOp(const CSbieProgressPtr& pProgress, bool bWait = false, const QString& InitialMsg = QString(), QWidget* pParent = NULL);
 	static QString		FormatError(const SB_STATUS& Error);
+#ifdef _WIN32
+	static QString		FormatHiveDiagnostics(const QString& boxName, const QString& regRoot, const QString& fileRoot, const QString& fileOwners = QString(), QVariantMap* diagnostics = nullptr, CSbieAPI::SHiveAction* retry = nullptr);
+#endif
 	void				CheckResults(QList<SB_STATUS> Results, QWidget* pParent, bool bAsync = false);
 
 	static QIcon		GetIcon(const QString& Name, int iAction = 1);
@@ -626,6 +630,11 @@ private:
 
 	//QMenu*				m_pMenuTools;
 	QAction*			m_pBoxAssistant;
+	QPointer<QAction>	m_pLastCleanup;
+	QString				m_LastCleanupReport;
+	QVariantList		m_LastCleanupArgs;
+	QSet<CSbieProgress*> m_AutoCleanup;
+	void				ShowCleanupAssistant(const QString& report, const QVariantList& args);
 
 	QAction*			m_pSeparator;
 	QLabel*				m_pLabel;

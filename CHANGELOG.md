@@ -15,6 +15,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - added the sources of Wineboxie, a manager for Wine prefixes on Linux, to the source tree
   - Note: the Linux products have their own version numbers and changelog, see SandboxieLinux/CHANGELOG.md
 - added an offline documentation browser with search, bookmarks, localized help and contextual F1 and hover previews
+- added guided registry hive recovery for SBIE2208 and SBIE1241 with handle owner details, live retry status and confirmed unload actions
 
 ### Changed
 - reworked SandMan into a backend-agnostic architecture so its logic can be reused by a future Linux version: the shared code was moved out of QSbieAPI.dll into a new QBoxAPI.dll, and MiscHelpers.dll was split into CoreHelpers.dll and GuiHelpers.dll
@@ -34,6 +35,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - fixed a possible out-of-bounds write and empty/garbage short-name copies when creating files in a sandbox whose root is on an SMB/network share: the short-name directory query result was used without verifying a record was actually returned (an SMB share can report success with no data) and without bounding the short-name length (thanks AcidGreg)
 - fixed a sandbox file copy being left locked (sharing violation for other processes until the owner exits) when file creation failed during post-processing: the copy handle is now released on every failure/exception path (thanks AcidGreg)
 - fixed INI saves silently discarding pending form edits and Sandbox Options accepting failed INI writes
+- fixed failed registry hive unloads being treated as successful and leaving unused hives mounted [#5723](https://github.com/sandboxie-plus/Sandboxie/issues/5723)
 
 ### Removed
 - removed support for building Sandboxie-Plus with Qt 5

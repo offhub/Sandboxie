@@ -247,14 +247,24 @@ void CBoxEngine::run()
 
     //qDebug() << "CBoxEngine::run took" << timer.elapsed() << "ms";
 
-    if (IsRunning()) {
-        if (ret.isError()) {
-            QString Error = tr("Uncaught exception at line %1: %2").arg(ret.property("lineNumber").toInt()).arg(ret.toString());
+    // Error conversion can execute JavaScript. Do it outside the lock,
+    // then serialize the terminal transition with Stop().
+    {
+        QMutexLocker lock(&m_Mutex);
+        QString Error;
+        if (IsRunning() && ret.isError()) {
+            lock.unlock();
+            Error = tr("Uncaught exception at line %1: %2").arg(ret.property("lineNumber").toInt()).arg(ret.toString());
             AppendLog(Error);
-            SetState(eError, Error);
+            lock.relock();
         }
-        else
-            SetState(eCompleted);
+        if (IsRunning()) {
+            if (!Error.isEmpty()) {
+                SetState(eError, Error);
+            }
+            else
+                SetState(eCompleted);
+        }
     }
 
     m_Result = m_pEngine->globalObject().property("result").toVariant();

@@ -936,7 +936,7 @@ next:
 		if (Status.IsError()) {
 			theAPI->m_JobCount -= m_JobQueue.count();
 			m_JobQueue.clear();
-			theHost->CheckResults(QList<SB_STATUS>() << Status);
+			theHost->CheckResults(QList<SB_STATUS>() << Status, Status.GetMsgCode() == SB_DeleteError);
 			return;
 		}
 		if (!m_JobQueue.isEmpty())

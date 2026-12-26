@@ -4,6 +4,9 @@
 #include <QUrl>
 #include "SbieView.h"
 #include "../SandMan.h"
+#ifdef _WIN32
+#include "../Wizards/BoxAssistant.h"
+#endif
 #include "BoxBackend.h"
 #include "../QSbieAPI/SbieUtils.h"
 #include "../../MiscHelpers/Common/SortFilterProxyModel.h"
@@ -409,6 +412,9 @@ void CSbieView::CreateMenu()
 		}
 	
 	m_pMenuTools = m_pMenuBox->addMenu(CSandMan::GetIcon("Maintenance"), tr("Sandbox Tools"));
+#ifdef _WIN32
+		m_pMenuHiveDiagnostics = m_pMenuTools->addAction(CSandMan::GetIcon("RegEdit"), tr("Troubleshoot Registry Hive..."), this, SLOT(OnSandBoxAction()));
+#endif
 		m_pMenuBrowseNT = m_pMenuTools->addAction(CSandMan::GetIcon("Objects"), tr("Browse NT Namespace"), this, SLOT(OnSandBoxAction()));
 #ifndef _WIN32
 		m_pMenuBrowseNT->setVisible(false); // the objects of Windows: there are none to browse here
@@ -568,6 +574,9 @@ void CSbieView::CreateOldMenu()
 		m_pMenuBrowse = m_pMenuTools->addAction(CSandMan::GetIcon("Tree"), tr("Browse Content"), this, SLOT(OnSandBoxAction()));
 		m_pMenuSnapshots = m_pMenuTools->addAction(CSandMan::GetIcon("Snapshots"), tr("Snapshots Manager"), this, SLOT(OnSandBoxAction()));
 		m_pMenuTools->addSeparator();
+#ifdef _WIN32
+		m_pMenuHiveDiagnostics = m_pMenuTools->addAction(CSandMan::GetIcon("RegEdit"), tr("Troubleshoot Registry Hive..."), this, SLOT(OnSandBoxAction()));
+#endif
 		m_pMenuBrowseNT = m_pMenuTools->addAction(CSandMan::GetIcon("Objects"), tr("Browse NT Namespace"), this, SLOT(OnSandBoxAction()));
 #ifndef _WIN32
 		m_pMenuBrowseNT->setVisible(false); // the objects of Windows: there are none to browse here
@@ -937,6 +946,9 @@ bool CSbieView::UpdateMenu(bool bAdvanced, const CSandBoxPtr &pBox, int iSandBox
 		}
 	}
 
+#ifdef _WIN32
+	m_pMenuHiveDiagnostics->setEnabled(iSandBoxeCount == 1 && pBox && pBox->IsEnabled());
+#endif
 	if (bBoxNotMounted)
 		iSandBoxeCount = 0;
 
@@ -1820,6 +1832,13 @@ void CSbieView::OnSandBoxAction(QAction* Action, const QList<CSandBoxPtr>& SandB
 		ShowOptions(SandBoxes.first());
 	else if (Action == m_pMenuBrowse)
 		ShowBrowse(SandBoxes.first());
+#ifdef _WIN32
+	else if (Action == m_pMenuHiveDiagnostics)
+	{
+		if (SandBoxes.size() == 1)
+			CBoxAssistant::ShowBoxHive(this, SandBoxes.first());
+	}
+#endif
 	else if (Action == m_pMenuBrowseNT)
 	{
 #ifdef _WIN32

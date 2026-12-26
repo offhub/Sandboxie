@@ -131,6 +131,7 @@ public:
 
 protected:
 	friend class JWizardObject;
+	friend class JCleanupWizard;
 
 	virtual void		init();
 
