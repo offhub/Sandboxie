@@ -167,7 +167,16 @@ jobs:
         run: |
           call Installer\buildVariables.cmd
           set "SBIE_QT_DIR=%GITHUB_WORKSPACE%\..\Qt\%qt_version%\msvc2022_64"
+          set "SBIE_CMAKE_ARGS=-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
           SandboxiePlus\cmake_plus.cmd x64 build_qt6
+
+      - name: Upload x64 compile commands
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: compile-commands-x64
+          path: SandboxiePlus/Build_CMake_x64/compile_commands.json
+          if-no-files-found: error
+          retention-days: 60
 
       - name: Build SbieShell x64
         run: msbuild /t:restore,build -p:RestorePackagesConfig=true SandboxiePlus\SbieShell\SbieShell.sln /p:Configuration="Release" /p:Platform=x64
