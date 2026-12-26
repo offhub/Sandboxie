@@ -324,3 +324,87 @@ SB_STATUS CSandBox::SwitchToDesktop()
 		return SB_OK; // nothign to do
 	return m_pAPI->SwitchToDesktop(m_Desktop);
 }
+
+bool CSandBox::HasFileHistory() const
+{
+	return !m_FilePath.isEmpty() && QFileInfo(QDir(m_FilePath).filePath("FileHistory")).isDir();
+}
+
+bool CSandBox::HasRegistryHistory() const
+{
+	return !m_FilePath.isEmpty() && QFileInfo(QDir(m_FilePath).filePath("RegistryHistory")).isDir();
+}
+
+bool CSandBox::HasFileStateHistory() const
+{
+	return !m_FilePath.isEmpty() && QFileInfo(QDir(m_FilePath).filePath("FileStateHistory")).isDir();
+}
+
+SB_PROGRESS CSandBox::CleanFileHistory()
+{
+	if (m_FilePath.isEmpty())
+		return SB_ERR(SB_PathFail);
+
+	if (GetBool("NeverDelete", false))
+		return SB_ERR(SB_DeleteProtect);
+
+	if (GetActiveProcessCount() > 0)
+		return SB_ERR(SB_DeleteNotEmpty);
+
+	return CleanBoxFolders(QStringList()
+		<< QDir(m_FilePath).filePath("FileHistory")
+		<< QDir(m_FilePath).filePath("RetainedVersions.cache"));
+}
+
+SB_PROGRESS CSandBox::CleanBoxExceptHistory(bool PreserveFileHistory, bool PreserveRegistryHistory, bool PreserveFileStateHistory)
+{
+	if (m_FilePath.isEmpty())
+		return SB_ERR(SB_PathFail);
+
+	if (GetBool("NeverDelete", false))
+		return SB_ERR(SB_DeleteProtect);
+
+	if (GetActiveProcessCount() > 0)
+		return SB_ERR(SB_DeleteNotEmpty);
+
+	QStringList BoxFolders;
+	bool KeepRoot = false;
+	QDir Root(m_FilePath);
+	foreach(const QFileInfo& Entry, Root.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
+		const QString Name = Entry.fileName();
+		if (PreserveFileHistory && Entry.isDir() && Name.compare("FileHistory", Qt::CaseInsensitive) == 0) {
+			KeepRoot = true;
+			continue;
+		}
+		if (PreserveRegistryHistory && Entry.isDir() && Name.compare("RegistryHistory", Qt::CaseInsensitive) == 0) {
+			KeepRoot = true;
+			continue;
+		}
+		if (PreserveFileStateHistory && Entry.isDir() && Name.compare("FileStateHistory", Qt::CaseInsensitive) == 0) {
+			KeepRoot = true;
+			continue;
+		}
+		if (PreserveFileHistory && Entry.isFile() && Name.compare(
+				"RetainedVersions.cache", Qt::CaseInsensitive) == 0) {
+			KeepRoot = true;
+			continue;
+		}
+		BoxFolders.append(Entry.absoluteFilePath());
+	}
+	return CleanBoxFoldersEx(BoxFolders, KeepRoot ? QString() : m_FilePath);
+}
+
+SB_PROGRESS CSandBox::CleanBoxFoldersEx(const QStringList& BoxFolders, const QString& RemoveRoot)
+{
+	return m_pAPI->BoxCleanBoxFoldersEx(this, BoxFolders, RemoveRoot);
+}
+
+SB_PROGRESS CSandBox::SelectSnapshotEx(const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory)
+{
+	return m_pAPI->BoxSelectSnapshotEx(this, ID, DeleteFileHistory, DeleteRegistryHistory, DeleteFileStateHistory);
+}
+
+SB_STATUS CSandBox::CommitIniChangesEx()
+{
+	return m_pAPI->BoxCommitIniChangesEx(this);
+}

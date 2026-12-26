@@ -4,6 +4,7 @@
 #include <QFileIconProvider>
 #include "ui_RecoveryWindow.h"
 #include "SbiePlusAPI.h"
+#include "../DeleteContentOptions.h"
 class CSimpleTreeModel;
 class CLogAutoScroll;
 
@@ -41,7 +42,8 @@ public:
 	~CRecoveryWindow();
 
 	bool		IsDeleteDialog() const;
-	bool		IsDeleteSnapshots() { return m_DeleteSnapshots; }
+	SDeleteContentOptions GetDeleteOptions() const;
+	void		SetDeleteOptions(const SDeleteContentOptions& Options);
 	int			GetUnfilteredFileCount() const { return m_UnfilteredFileCount; }
 
 	static bool	IsFileIgnored(const CSandBoxPtr& pBox, const QString& diskPath, const QString& boxedPath);
@@ -106,7 +108,6 @@ protected:
 	int m_LastTargetIndex;
 	bool m_bTargetsChanged;
 	bool m_bReloadPending;
-	bool m_DeleteSnapshots;
 	bool m_bImmediate;
 	int m_UnfilteredFileCount;
 	int m_IgnoredFileCount;

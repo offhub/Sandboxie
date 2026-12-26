@@ -105,6 +105,18 @@
     <ClCompile Include="Windows\RecoveryWindow.cpp">
       <Filter>Windows</Filter>
     </ClCompile>
+    <ClCompile Include="Windows\FileHistoryWindow.cpp">
+      <Filter>Windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Windows\RetainedVersionsCache.cpp">
+      <Filter>Windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Windows\FileStateHistoryWidget.cpp">
+      <Filter>Windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Windows\RegistryHistoryWindow.cpp">
+      <Filter>Windows</Filter>
+    </ClCompile>
     <ClCompile Include="Helpers\FindTool.cpp">
       <Filter>Helpers</Filter>
     </ClCompile>
@@ -517,6 +529,21 @@
     <QtMoc Include="Windows\RecoveryWindow.h">
       <Filter>Windows</Filter>
     </QtMoc>
+    <QtMoc Include="Windows\FileHistoryWindow.h">
+      <Filter>Windows</Filter>
+    </QtMoc>
+    <QtMoc Include="Windows\FileStateHistoryWidget.h">
+      <Filter>Windows</Filter>
+    </QtMoc>
+    <QtMoc Include="Windows\RegistryHistoryWindow.h">
+      <Filter>Windows</Filter>
+    </QtMoc>
+    <ClInclude Include="Windows\HistoryWindowUtils.h">
+      <Filter>Windows</Filter>
+    </ClInclude>
+    <ClInclude Include="Windows\RetainedVersionsCache.h">
+      <Filter>Windows</Filter>
+    </ClInclude>
     <QtMoc Include="Models\TraceModel.h">
       <Filter>Models</Filter>
     </QtMoc>
@@ -529,6 +556,9 @@
     <QtMoc Include="BoxJob.h">
       <Filter>SandMan</Filter>
     </QtMoc>
+    <ClInclude Include="DeleteContentOptions.h">
+      <Filter>SandMan</Filter>
+    </ClInclude>
     <QtMoc Include="SbieProcess.h">
       <Filter>SandMan</Filter>
     </QtMoc>

@@ -758,7 +758,7 @@ _FX NTSTATUS Key_MarkDeletedEx_v2(const WCHAR* TruePath, const WCHAR* ValueName)
     LeaveCriticalSection(Key_PathRoot_CritSec);
 
     // bTruncated covers the OOM case: see File_MarkDeleted_internal for details.
-    if (bSet || bTruncated) 
+    if (bSet || bTruncated)
     {
         // Do NOT bump Key_PathsVersion here.  Per-delete invalidation can reset
         // in-progress registry merge state and make a single delete operation

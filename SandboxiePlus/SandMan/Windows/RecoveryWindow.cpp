@@ -518,7 +518,6 @@ CRecoveryWindow::CRecoveryWindow(const CSandBoxPtr& pBox, bool bImmediate, QWidg
 	m_LastTargetIndex = 0;
 	m_bTargetsChanged = false;
 	m_bReloadPending = false;
-	m_DeleteSnapshots = false;
 	m_UnfilteredFileCount = 0;
 	m_IgnoredFileCount = 0;
 
@@ -583,6 +582,11 @@ CRecoveryWindow::CRecoveryWindow(const CSandBoxPtr& pBox, bool bImmediate, QWidg
 	connect(ui.btnDelete, SIGNAL(clicked(bool)), this, SLOT(OnDelete()));
 	connect(ui.cmbRecover, SIGNAL(currentIndexChanged(int)), this, SLOT(OnTargetChanged()));
 	connect(ui.btnDeleteAll, SIGNAL(clicked(bool)), this, SLOT(OnDeleteAll()));
+	QMenu* pDelMenu = new QMenu(ui.btnDeleteAll);
+	pDelMenu->addAction(tr("Delete everything, including all snapshots"), this, SLOT(OnDeleteEverything()));
+	ui.btnDeleteAll->setPopupMode(QToolButton::MenuButtonPopup);
+	ui.btnDeleteAll->setMinimumWidth(ui.btnDeleteAll->fontMetrics().horizontalAdvance(ui.btnDeleteAll->text()) + 44);
+	ui.btnDeleteAll->setMenu(pDelMenu);
 	connect(ui.btnClose, SIGNAL(clicked(bool)), this, SLOT(close()));
 
 	QMenu* pRecMenu = new QMenu(ui.btnRecover);
@@ -590,12 +594,6 @@ CRecoveryWindow::CRecoveryWindow(const CSandBoxPtr& pBox, bool bImmediate, QWidg
 	m_pRemember->setCheckable(true);
 	ui.btnRecover->setPopupMode(QToolButton::MenuButtonPopup);
 	ui.btnRecover->setMenu(pRecMenu);
-
-	QMenu* pDelMenu = new QMenu(ui.btnDeleteAll);
-	pDelMenu->addAction(tr("Delete everything, including all snapshots"), this, SLOT(OnDeleteEverything()));
-	ui.btnDeleteAll->setPopupMode(QToolButton::MenuButtonPopup);
-	ui.btnDeleteAll->setMinimumWidth(ui.btnDeleteAll->fontMetrics().horizontalAdvance(ui.btnDeleteAll->text()) + 44); // the text and the arrow: it was cut short
-	ui.btnDeleteAll->setMenu(pDelMenu);
 
 	restoreGeometry(theConf->GetBlob("RecoveryWindow/Window_Geometry"));
 
@@ -664,6 +662,36 @@ int	CRecoveryWindow::exec()
 	ui.btnDeleteAll->setVisible(true);
 	CSandMan::SafeShow(this);
 	return QDialog::exec();
+}
+
+SDeleteContentOptions CRecoveryWindow::GetDeleteOptions() const
+{
+	EDeleteHistoryMode HistoryMode = eDeleteHistoryNone;
+	if (ui.chkDeleteFileHistory->isChecked() && ui.chkDeleteRegistryHistory->isChecked())
+		HistoryMode = eDeleteHistoryAll;
+	else if (ui.chkDeleteFileHistory->isChecked())
+		HistoryMode = eDeleteHistoryRetainedFiles;
+	else if (ui.chkDeleteRegistryHistory->isChecked())
+		HistoryMode = eDeleteHistoryRegistry;
+	return SDeleteContentOptions(ui.chkDeleteSnapshots->isChecked(), HistoryMode,
+		ui.chkDeleteFileStateHistory->isChecked());
+}
+
+void CRecoveryWindow::SetDeleteOptions(const SDeleteContentOptions& Options)
+{
+	const bool HasSnapshots = m_pBox->HasSnapshots();
+	const bool HasFileHistory = m_pBox->HasFileHistory();
+	const bool HasRegistryHistory = m_pBox->HasRegistryHistory();
+	const bool HasFileStateHistory = m_pBox->HasFileStateHistory();
+	ui.chkDeleteSnapshots->setChecked(Options.DeleteSnapshots && HasSnapshots);
+	ui.chkDeleteSnapshots->setVisible(HasSnapshots);
+	ui.chkDeleteFileHistory->setChecked(Options.DeleteFileHistory() && HasFileHistory);
+	ui.chkDeleteFileHistory->setVisible(HasFileHistory);
+	ui.chkDeleteRegistryHistory->setChecked(Options.DeleteRegistryHistory() && HasRegistryHistory);
+	ui.chkDeleteRegistryHistory->setVisible(HasRegistryHistory);
+	ui.chkDeleteFileStateHistory->setChecked(
+		Options.DeleteFileStateHistory && HasFileStateHistory);
+	ui.chkDeleteFileStateHistory->setVisible(HasFileStateHistory);
 }
 
 bool CRecoveryWindow::IsDeleteDialog() const
@@ -766,16 +794,16 @@ void CRecoveryWindow::OnDelete()
 	FindFiles();
 }
 
+void CRecoveryWindow::OnDeleteEverything()
+{
+	SetDeleteOptions(SDeleteContentOptions(true, eDeleteHistoryAll, true));
+	OnDeleteAll();
+}
+
 void CRecoveryWindow::OnDeleteAll()
 {
 	this->setResult(1);
 	this->close();
-}
-
-void CRecoveryWindow::OnDeleteEverything()
-{
-	m_DeleteSnapshots = true;
-	OnDeleteAll();
 }
 
 void CRecoveryWindow::OnShowAllChanged(int state)

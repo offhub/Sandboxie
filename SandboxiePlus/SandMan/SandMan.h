@@ -14,6 +14,7 @@
 
 //#include "BoxBackend.h"
 #include "SbiePlusAPI.h"
+#include "DeleteContentOptions.h"
 
 class CStartupMessageBuffer;
 class CPopUpWindow;
@@ -144,7 +145,7 @@ public:
 		eForDelete
 	};
 
-	SB_STATUS			DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, bool DeleteSnapshots = true);
+	SB_STATUS			DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, const SDeleteContentOptions& Options = SDeleteContentOptions());
 
 	void				UpdateProcesses();
 
@@ -187,6 +188,8 @@ public:
 	void				OpenSettings(const QString& Tab = QString());
 
 	void				EditIni(const QString& IniPath, bool bPlus = false);
+	bool				OpenFileInEditor(const QString& FilePath, quintptr* pProcessHandle = NULL, bool bElevated = false);
+	bool				OpenFileInEditor(const QString& FilePath, const QString& EditorPath, quintptr* pProcessHandle = NULL, bool bElevated = false);
 
 	void				UpdateDrives();
 	void				UpdateForceUSB();
@@ -364,7 +367,7 @@ public slots:
 	void				OnFileToRecover(const QString& BoxName, const QString& FilePath, const QString& BoxPath, quint32 ProcessId);
 	void				OnFileRecovered(const QString& BoxName, const QString& FilePath, const QString& BoxPath);
 
-	bool				OpenRecovery(const CSandBoxPtr& pBox, bool& DeleteSnapshots, bool bCloseEmpty = false);
+	bool				OpenRecovery(const CSandBoxPtr& pBox, SDeleteContentOptions& Options, bool bCloseEmpty = false);
 	class CRecoveryWindow* ShowRecovery(const CSandBoxPtr& pBox);
 
 	void				TryFix(quint32 MsgCode, const QStringList& MsgData, const QString& ProcessName, const QString& BoxName);
@@ -673,6 +676,8 @@ private:
 	bool				m_bIconBusy;
 	bool				m_bIconSun;
 	int					m_iDeletingContent;
+	QSet<QString>			m_DeletingBoxes;
+	QSet<QString>			m_AutoCompactingV3Boxes;
 
 	bool				m_bOnTop;
 

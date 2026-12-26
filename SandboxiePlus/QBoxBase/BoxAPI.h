@@ -120,6 +120,9 @@ public:
 	// implements them, there are no snapshots, cleaning is not supported, and
 	// the ini of a box is its section like everybody's.
 	//
+	virtual SB_PROGRESS	BoxCleanBoxFoldersEx(CSandBox* pBox, const QStringList& BoxFolders, const QString& RemoveRoot);
+	virtual SB_PROGRESS	BoxSelectSnapshotEx(CSandBox* pBox, const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory);
+	virtual SB_STATUS	BoxCommitIniChangesEx(CSandBox* pBox);
 	virtual void			BoxInitConfig(CSandBox* pBox);
 	virtual void	BoxUpdateDetails(CSandBox* pBox);
 	virtual void	BoxOpenBox(CSandBox* pBox);
@@ -161,6 +164,7 @@ public:
 	// Have the backend read the certificate again.
 	virtual SB_STATUS		ReloadCert();
 	virtual void			CommitIniChanges();
+	virtual SB_STATUS		CommitIniChangesEx();
 	virtual QString			SbieIniGet(const QString& Section, const QString& Setting, quint32 Index = 0, qint32* ErrCode = NULL, quint32* pType = NULL);
 	virtual QString			SbieIniGet2(const QString& Section, const QString& Setting, quint32 Index = 0, bool bWithGlobal = false, bool bNoExpand = true, bool withTemplates = false);
 	virtual QString			SbieIniGetEx(const QString& Section, const QString& Setting);

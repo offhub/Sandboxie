@@ -28,19 +28,40 @@ typedef long NTSTATUS;
 // same, reaching the box through a pointer instead of being part of it.
 //
 
-SB_STATUS CSbiePlusAPI::BoxCopyFolder(const CSbieProgressPtr& pProgress, const QString& SourcePath, const QString& DestinationPath)
+struct SCopyHistoryOptions
 {
-	SNtObject src_dir(L"\\??\\" + SourcePath.toStdWString());
-	SNtObject dest_dir(L"\\??\\" + DestinationPath.toStdWString());
-	NTSTATUS status = NtIo_CopyFolder(&src_dir.attr, &dest_dir.attr, [](const WCHAR* info, void* param) {
+	bool IncludeFileHistory;
+	bool IncludeRegistryHistory;
+	bool IncludeFileStateHistory;
+};
+
+SB_STATUS CSbiePlusAPI::BoxCopyFolder(const CSbieProgressPtr& pProgress, const QString& SourcePath, const QString& DestinationPath,
+	bool IncludeFileHistory, bool IncludeRegistryHistory, bool IncludeFileStateHistory)
+{
+	SCopyHistoryOptions Options = { IncludeFileHistory, IncludeRegistryHistory, IncludeFileStateHistory };
+	const QString NativeSourcePath = QDir::toNativeSeparators(SourcePath);
+	const QString NativeDestinationPath = QDir::toNativeSeparators(DestinationPath);
+	SNtObject src_dir(L"\\??\\" + NativeSourcePath.toStdWString());
+	SNtObject dest_dir(L"\\??\\" + NativeDestinationPath.toStdWString());
+	NTSTATUS status = NtIo_CopyFolderEx(&src_dir.attr, &dest_dir.attr, [](const WCHAR* info, void* param) {
 		CSbieProgress* pProgress = (CSbieProgress*)param;
 		pProgress->ShowMessage(CSandBox::tr("Copying folder: %1").arg(QString::fromWCharArray(info)));
 		return !pProgress->IsCanceled();
-	}, pProgress.data());
+	}, pProgress.data(), [](const WCHAR* name, ULONG attributes, ULONG depth, void* param) {
+		Q_UNUSED(attributes);
+		SCopyHistoryOptions* Options = (SCopyHistoryOptions*)param;
+		return depth != 0 ||
+			((Options->IncludeFileHistory || _wcsicmp(name, L"FileHistory") != 0) &&
+			(Options->IncludeFileHistory ||
+				_wcsicmp(name, L"RetainedVersions.cache") != 0) &&
+			(Options->IncludeRegistryHistory || _wcsicmp(name, L"RegistryHistory") != 0) &&
+			(Options->IncludeFileStateHistory || _wcsicmp(name, L"FileStateHistory") != 0));
+	}, &Options);
 	if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND)
 		return SB_ERR((ESbieMsgCodes)SBX_FailedCopyDir, QVariantList() << SourcePath << DestinationPath, status);
 	return SB_OK;
 }
+
 
 quint64 CSbiePlusAPI::GetFileSizeOnDisk(const QString& Path)
 {

@@ -6,7 +6,8 @@
 #include "../MiscHelpers/Common/Common.h"
 
 
-CCompressDialog::CCompressDialog(QWidget *parent)
+CCompressDialog::CCompressDialog(QWidget *parent, bool HasFileHistory, bool HasRegistryHistory,
+	bool HasFileStateHistory)
 	: QDialog(parent)
 {
 	Qt::WindowFlags flags = windowFlags();
@@ -38,6 +39,15 @@ CCompressDialog::CCompressDialog(QWidget *parent)
 	ui.cmbCompression->addItem(tr("Maximum"), 7);
 	ui.cmbCompression->addItem(tr("Ultra"), 9);
 	ui.cmbCompression->setCurrentIndex(ui.cmbCompression->findData(theConf->GetInt("Options/ExportCompression", 3)));
+	ui.chkFileHistory->setVisible(HasFileHistory);
+	ui.chkRegistryHistory->setVisible(HasRegistryHistory);
+	ui.chkFileStateHistory->setVisible(HasFileStateHistory);
+	ui.grpHistory->setVisible(HasFileHistory || HasRegistryHistory || HasFileStateHistory);
+	QSizePolicy WarningPolicy = ui.lblHistoryWarning->sizePolicy();
+	WarningPolicy.setRetainSizeWhenHidden(HasFileHistory);
+	ui.lblHistoryWarning->setSizePolicy(WarningPolicy);
+	connect(ui.chkFileHistory, &QCheckBox::toggled, ui.lblHistoryWarning, &QWidget::setVisible);
+	ui.lblHistoryWarning->setStyleSheet("QLabel { color: #c06000; }");
 
 #ifdef PRODUCT_WINEBOXIE
 	// About a third of a prefix is Wine's own files (system32, syswow64, winsxs...), which any Wine makes again
@@ -49,6 +59,7 @@ CCompressDialog::CCompressDialog(QWidget *parent)
 #endif
 	connect(ui.buttonBox, SIGNAL(accepted()), SLOT(accept()));
 	connect(ui.buttonBox, SIGNAL(rejected()), SLOT(reject()));
+	adjustSize();
 
 	//restoreGeometry(theConf->GetBlob("CompressDialog/Window_Geometry"));
 }
@@ -85,6 +96,21 @@ bool CCompressDialog::OmitWineFiles()
 bool CCompressDialog::MakeSolid()
 {
 	return ui.chkSolid->isChecked();
+}
+
+bool CCompressDialog::IncludeFileHistory() const
+{
+	return ui.chkFileHistory->isChecked();
+}
+
+bool CCompressDialog::IncludeRegistryHistory() const
+{
+	return ui.chkRegistryHistory->isChecked();
+}
+
+bool CCompressDialog::IncludeFileStateHistory() const
+{
+	return ui.chkFileStateHistory->isChecked();
 }
 
 void CCompressDialog::SetMustEncrypt()

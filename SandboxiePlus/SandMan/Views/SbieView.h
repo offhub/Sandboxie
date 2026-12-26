@@ -249,7 +249,10 @@ private:
 	QAction*				m_pMenuShowLog = NULL;	// Wineboxie: the box's log of starts, stops and Wine's messages
 	QAction*				m_pMenuBrowseNT;
 #ifdef _WIN32
+	QAction*				m_pMenuHistory;
+	QAction*				m_pMenuRegistryHistory;
 	QAction*				m_pMenuHiveDiagnostics;
+	QAction*				m_pMenuCompactDeleteV3;
 #endif
 	QAction*				m_pMenuBrowse;
 	QAction*				m_pMenuRefresh;

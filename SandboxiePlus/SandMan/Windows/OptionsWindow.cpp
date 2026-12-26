@@ -858,6 +858,8 @@ QString COptionsWindow::CopyHelpSetting(int action)
 	case eDontCopy: return "DontCopy";
 	case eCopyEmpty: return "CopyEmpty";
 	case eCopyNewer: return "CopyNewer";
+	case eKeepFileVersions: return "FileVersioningInclude";
+	case eKeepFileVersionsExclude: return "FileVersioningExclude";
 	default: return QString();
 	}
 }
@@ -1076,6 +1078,7 @@ void COptionsWindow::BindSettingHelp()
 	help->Bind(ui.cmbBorderCapture, "HideBordersFromCapture");
 	help->Bind(ui.chkAutoEmpty, "AutoDelete");
 	help->Bind(ui.cmbAutoDeleteSnapshot, "AutoDeleteSnapshotTarget");
+	help->Bind(ui.cmbAutoDeleteHistory, "AutoDeleteHistoryMode");
 
 	help->Bind(ui.chkForceProtection, "ForceProtectionOnMount");
 	help->Bind(ui.chkEncrypt, "UseFileImage");

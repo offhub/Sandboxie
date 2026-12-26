@@ -88,7 +88,12 @@ public:
 	virtual bool					IsEmpty() const;
 	virtual bool					IsInitialized() const;
 	virtual bool					HasSnapshots() const;
+	bool						HasFileHistory() const;
+	bool						HasRegistryHistory() const;
+	bool						HasFileStateHistory() const;
 	virtual SB_PROGRESS				CleanBox();
+	SB_PROGRESS						CleanFileHistory();
+	SB_PROGRESS						CleanBoxExceptHistory(bool PreserveFileHistory, bool PreserveRegistryHistory, bool PreserveFileStateHistory);
 	virtual SB_STATUS				RenameBox(const QString& NewName);
 	virtual SB_STATUS				RemoveBox();
 
@@ -100,6 +105,7 @@ public:
 	virtual SB_PROGRESS				TakeSnapshot(const QString& Name);
 	virtual SB_PROGRESS				RemoveSnapshot(const QString& ID);
 	virtual SB_PROGRESS				SelectSnapshot(const QString& ID);
+	SB_PROGRESS						SelectSnapshotEx(const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory = false);
 	virtual SB_STATUS				SetSnapshotInfo(const QString& ID, const QString& Name, const QString& Description = QString());
 
 	// Mount Manager
@@ -116,6 +122,7 @@ public:
 	virtual SB_STATUS				RenameSection(const QString& NewName, bool deleteOld = true);
 	virtual SB_STATUS				RemoveSection();
 	virtual void					CommitIniChanges();
+	SB_STATUS						CommitIniChangesEx();
 
 	virtual SB_STATUS				SbieIniSet(const QString& Section, const QString& Setting, const QString& Value, ESetMode Mode = eIniUpdate, bool bRefresh = true);
 	virtual QString					SbieIniGet(const QString& Section, const QString& Setting, quint32 Index, qint32* ErrCode = NULL, quint32* pType = NULL) const;
@@ -132,6 +139,7 @@ protected:
 	friend class CWineAPI;
 
 	SB_PROGRESS						CleanBoxFolders(const QStringList& BoxFolders);
+	SB_PROGRESS						CleanBoxFoldersEx(const QStringList& BoxFolders, const QString& RemoveRoot);
 
 	QString							m_FilePath;
 	QString							m_FileRePath; // reparsed Nt path

@@ -3271,18 +3271,47 @@ void CSandMan::OnBoxSelected()
 	}
 }
 
-SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, bool DeleteSnapshots)
+static SDeleteContentOptions ParseAutoDeleteHistoryMode(const QString& Value)
+{
+	if (Value.compare("None", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryNone, false);
+	if (Value.compare("RetainedFiles", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryRetainedFiles, false);
+	if (Value.compare("FileStates", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryNone, true);
+	if (Value.compare("File", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryRetainedFiles, true);
+	if (Value.compare("Registry", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryRegistry, false);
+	if (Value.compare("All", Qt::CaseInsensitive) == 0)
+		return SDeleteContentOptions(false, eDeleteHistoryAll, true);
+	return SDeleteContentOptions(false, eDeleteHistoryLegacy, false);
+}
+
+SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, const SDeleteContentOptions& Options)
 {
 	SB_STATUS Ret = SB_OK;
-
-	if (Mode != eAuto) {
-		Ret = pBox->TerminateAll();
-		if (Ret.IsError())
-			return Ret;
-		UpdateProcesses();
-	}
-
 	auto pBoxEx = pBox.objectCast<CSandBoxPlus>();
+	SDeleteContentOptions EffectiveOptions = Options;
+	if (Mode == eForDelete) {
+		EffectiveOptions.DeleteSnapshots = true;
+		EffectiveOptions.HistoryMode = eDeleteHistoryAll;
+		EffectiveOptions.DeleteFileStateHistory = true;
+	}
+	else if (EffectiveOptions.HistoryMode == eDeleteHistoryLegacy) {
+		EffectiveOptions.HistoryMode = !EffectiveOptions.DeleteSnapshots && pBox->HasSnapshots()
+			? eDeleteHistoryNone : eDeleteHistoryAll;
+		EffectiveOptions.DeleteFileStateHistory =
+			EffectiveOptions.HistoryMode == eDeleteHistoryAll;
+	}
+	const bool DeleteFileHistory = EffectiveOptions.DeleteFileHistory() || !pBox->HasFileHistory();
+	const bool DeleteRegistryHistory = EffectiveOptions.DeleteRegistryHistory() || !pBox->HasRegistryHistory();
+	const bool DeleteFileStateHistory = EffectiveOptions.DeleteFileStateHistory || !pBox->HasFileStateHistory();
+	EffectiveOptions.DeleteFileStateHistory = DeleteFileStateHistory;
+	EffectiveOptions.HistoryMode = DeleteFileHistory
+		? (DeleteRegistryHistory ? eDeleteHistoryAll : eDeleteHistoryRetainedFiles)
+		: (DeleteRegistryHistory ? eDeleteHistoryRegistry : eDeleteHistoryNone);
+	m_DeletingBoxes.insert(pBox->GetName());
 	const bool UseAsyncDelete = theConf->GetBool("Options/UseAsyncBoxOps", false) || theGUI->IsSilentMode();
 	QString AutoDeleteSnapshotTarget = pBox->GetText("AutoDeleteSnapshotTarget", QString(), true, true, true);
 	if (AutoDeleteSnapshotTarget.compare("Current", Qt::CaseInsensitive) != 0
@@ -3291,17 +3320,33 @@ SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, boo
 	const bool UseCurrentSnapshot = Mode == eAuto
 		&& AutoDeleteSnapshotTarget.compare("Current", Qt::CaseInsensitive) == 0;
 
+	if (Mode != eAuto) {
+		Ret = pBox->TerminateAll();
+		if (Ret.IsError()) {
+			m_DeletingBoxes.remove(pBox->GetName());
+			return Ret;
+		}
+		UpdateProcesses();
+	}
+
 	if (pBoxEx->UseImageFile()) {
 		if (pBoxEx->GetMountRoot().isEmpty()) {
-			if (Mode != eForDelete)
+			if (Mode != eForDelete) {
+				m_DeletingBoxes.remove(pBox->GetName());
 				return CSbieStatus(SB_DeleteNoMount);
+			}
 
-			if(QFile::exists(pBoxEx->GetBoxImagePath()) && !QFile::remove(pBoxEx->GetBoxImagePath()))
+			if(QFile::exists(pBoxEx->GetBoxImagePath()) && !QFile::remove(pBoxEx->GetBoxImagePath())) {
+				m_DeletingBoxes.remove(pBox->GetName());
 				return SB_ERR(SB_DeleteFailed, QVariantList() << pBoxEx->GetName() << pBoxEx->GetBoxImagePath());
+			}
 
-			if(QDir().exists(pBoxEx->GetFileRoot()) && !QDir().rmdir(pBoxEx->GetFileRoot()))
+			if(QDir().exists(pBoxEx->GetFileRoot()) && !QDir().rmdir(pBoxEx->GetFileRoot())) {
+				m_DeletingBoxes.remove(pBox->GetName());
 				return SB_ERR(SB_DeleteFailed, QVariantList() << pBoxEx->GetName() << pBoxEx->GetFileRoot());
+			}
 
+			m_DeletingBoxes.remove(pBox->GetName());
 			return Ret;
 		}
 	}
@@ -3312,8 +3357,12 @@ SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, boo
 		// schedule async OnBoxDelete triggers and clean up
 		//
 
-		if (UseAsyncDelete)
-			return pBoxEx->DeleteContentAsync(DeleteSnapshots, UseCurrentSnapshot);
+		if (UseAsyncDelete) {
+			Ret = pBoxEx->DeleteContentAsync(EffectiveOptions, UseCurrentSnapshot);
+			if (Ret.IsError())
+				m_DeletingBoxes.remove(pBox->GetName());
+			return Ret;
+		}
 	}
 
 	m_iDeletingContent++;
@@ -3351,26 +3400,32 @@ SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, boo
 #ifdef PRODUCT_WINEBOXIE
 		// The content is what the box's programs wrote to the home folder. The
 		// prefix is the installation: it goes back to the snapshot the box is
-		// on only when that was asked for by hand (DeleteSnapshots stands for
+		// on only when that was asked for by hand (EffectiveOptions.DeleteSnapshots stands for
 		// that here; a prefix without its snapshots would be no prefix).
 		// After the last program of an isolated box ended, the box itself is
 		// still up for a moment: it is taken down, there is nothing in it.
 		if (Mode == eAuto && pBox->GetActiveProcessCount() == 0)
 			theAPI->StopBox(pBox->GetName());
 		Status = pBox->CleanBox();
-		if (!Status.IsError() && Mode == eCleanUp && DeleteSnapshots && pBox->HasSnapshots()) {
+		if (!Status.IsError() && Mode == eCleanUp && EffectiveOptions.DeleteSnapshots && pBox->HasSnapshots()) {
 			QString Current;
 			pBox->GetDefaultSnapshot(&Current);
 			if (!Current.isEmpty())
 				Status = pBox->SelectSnapshot(Current);
 		}
 #else
-		if (Mode != eForDelete && !DeleteSnapshots && pBox->HasSnapshots()) {
+		if (Mode != eForDelete && !EffectiveOptions.DeleteSnapshots && pBox->HasSnapshots()) {
 			QString Current;
 			QString Default = pBox->GetDefaultSnapshot(&Current);
-			Status = pBox->SelectSnapshot(UseCurrentSnapshot ? Current : Default);
+			Status = pBoxEx->SelectSnapshotEx(UseCurrentSnapshot ? Current : Default,
+				EffectiveOptions.DeleteFileHistory(), EffectiveOptions.DeleteRegistryHistory(),
+				EffectiveOptions.DeleteFileStateHistory);
 		}
-		else // if there are no snapshots just use the normal cleaning procedure
+		else if (!EffectiveOptions.DeleteFileHistory() || !EffectiveOptions.DeleteRegistryHistory() ||
+				!EffectiveOptions.DeleteFileStateHistory)
+			Status = pBoxEx->CleanBoxExceptHistory(!EffectiveOptions.DeleteFileHistory(),
+				!EffectiveOptions.DeleteRegistryHistory(), !EffectiveOptions.DeleteFileStateHistory);
+		else // if everything is selected, use the normal cleaning procedure
 			Status = pBox->CleanBox();
 #endif
 
@@ -3384,6 +3439,7 @@ SB_STATUS CSandMan::DeleteBoxContent(const CSandBoxPtr& pBox, EDelMode Mode, boo
 	}
 
 finish:
+	m_DeletingBoxes.remove(pBox->GetName());
 	m_iDeletingContent = qMax(0, m_iDeletingContent - 1);
 	if (m_pTrayIcon) {
 		bool isConnected = theAPI->IsConnected();
@@ -3590,6 +3646,8 @@ void CSandMan::OnBoxOpened(const CSandBoxPtr& pBox)
 
 void CSandMan::OnBoxClosed(const CSandBoxPtr& pBox)
 {
+	const bool bAutoCompactFinished = m_AutoCompactingV3Boxes.remove(pBox->GetName());
+
 #ifdef SANDBOXIE_DESKTOP
 	// tear down seamless proxying when the box's last process exits
 	{
@@ -3656,23 +3714,48 @@ void CSandMan::OnBoxClosed(const CSandBoxPtr& pBox)
 	{
 		if (pBox->GetBool("AutoDelete", false))
 		{
-			bool DeleteSnapshots = false;
+			SDeleteContentOptions Options = ParseAutoDeleteHistoryMode(
+				pBox->GetText("AutoDeleteHistoryMode", QString(), true, true, true));
+			if (Options.HistoryMode == eDeleteHistoryLegacy) {
+				Options.HistoryMode = pBox->HasSnapshots()
+					? eDeleteHistoryNone : eDeleteHistoryAll;
+				Options.DeleteFileStateHistory = !pBox->HasSnapshots();
+			}
 			// if this box auto deletes first show the recovry dialog with the option to abort deletion
-			if (!theGUI->OpenRecovery(pBox, DeleteSnapshots, true)) // unless no files are found than continue silently
+			if (!theGUI->OpenRecovery(pBox, Options, true)) // unless no files are found than continue silently
 				return;
 
 			if (theConf->GetBool("Options/AutoBoxOpsNotify", false))
 				OnLogMessage(tr("Auto deleting content of %1").arg(GetBoxDisplayName(pBox)), true);
 
-			SB_STATUS Status = DeleteBoxContent(pBox, eAuto, DeleteSnapshots);
+			SB_STATUS Status = DeleteBoxContent(pBox, eAuto, Options);
 			if (Status.IsError()) // said, not swallowed: the user was told the content goes
 				OnLogMessage(tr("The content of %1 could not be deleted: %2").arg(GetBoxDisplayName(pBox), FormatError(Status)), true);
 		}
+	}
+
+	const bool bAutoDelete = pBox->GetBool("AutoDelete", false);
+	const bool bAutoRemove = pBox->GetBool("AutoRemove", false);
+	const bool bUseFileDeleteV3Global = theAPI->GetGlobalSettings()->GetBool("UseFileDeleteV3", false);
+	const bool bUseRegDeleteV3Global = theAPI->GetGlobalSettings()->GetBool("UseRegDeleteV3", false);
+	const bool bDeleteV3Enabled = pBox->GetBool("UseFileDeleteV3", bUseFileDeleteV3Global)
+		|| pBox->GetBool("UseRegDeleteV3", bUseRegDeleteV3Global);
+	if (!bAutoCompactFinished
+		&& !bAutoDelete
+		&& !bAutoRemove
+		&& !m_DeletingBoxes.contains(pBox->GetName())
+		&& bDeleteV3Enabled
+		&& pBox->GetBool("AutoCompactV3", false)) {
+		m_AutoCompactingV3Boxes.insert(pBox->GetName());
+		SB_RESULT(quint32) Status = RunStart(pBox->GetName(), "compact_delete_v3");
+		if (Status.IsError())
+			m_AutoCompactingV3Boxes.remove(pBox->GetName());
 	}
 }
 
 void CSandMan::OnBoxCleaned(CSandBoxPlus* pBoxEx)
 {
+	m_DeletingBoxes.remove(pBoxEx->GetName());
 	if (pBoxEx->GetBool("AutoRemove", false))
 	{
 		if (theConf->GetBool("Options/AutoBoxOpsNotify", false))
@@ -6245,6 +6328,41 @@ void CSandMan::EditIni(const QString& IniPath, bool bPlus)
 #endif
 }
 
+#ifdef _WIN32
+bool CSandMan::OpenFileInEditor(
+	const QString& FilePath, quintptr* pProcessHandle, bool bElevated)
+{
+	return OpenFileInEditor(FilePath,
+		theConf->GetString("Options/Editor", "notepad.exe"),
+		pProcessHandle, bElevated);
+}
+
+bool CSandMan::OpenFileInEditor(
+	const QString& FilePath, const QString& EditorPath,
+	quintptr* pProcessHandle, bool bElevated)
+{
+	std::wstring Editor = EditorPath.toStdWString();
+	std::wstring Parameters = L"\"" + FilePath.toStdWString() + L"\"";
+
+	SHELLEXECUTEINFOW si = { 0 };
+	si.cbSize = sizeof(si);
+	si.fMask = SEE_MASK_NOCLOSEPROCESS;
+	si.hwnd = NULL;
+	si.lpVerb = bElevated ? L"runas" : NULL;
+	si.lpFile = Editor.c_str();
+	si.lpParameters = Parameters.c_str();
+	si.lpDirectory = NULL;
+	si.nShow = SW_SHOW;
+	si.hInstApp = NULL;
+	if (!ShellExecuteExW(&si))
+		return false;
+	if (pProcessHandle)
+		*pProcessHandle = (quintptr)si.hProcess;
+	else if (si.hProcess)
+		CloseHandle(si.hProcess);
+	return true;
+}
+#endif
 #ifdef PRODUCT_WINEBOXIE
 #include "Windows/PrefixImportWindow.h"
 
@@ -6564,6 +6682,7 @@ QString CSandMan::FormatError(const SB_STATUS& Error)
 	case SB_PasswordBad:	Message = tr("The config password must not be longer than 64 characters"); break;
 	case SB_Canceled:		Message = tr("The operation was canceled by the user"); break;
 	case SB_DeleteNoMount:	Message = tr("The content of an unmounted sandbox can not be deleted"); break;
+	case SB_SnapNoSpace:	Message = tr("Not enough free space for the snapshot operation"); break;
 
 	case SB_OtherError:		Message = tr("%1"); break;
 

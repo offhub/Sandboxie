@@ -170,7 +170,15 @@ add_executable(SandMan WIN32
 # What only Windows has
 if(WIN32)
     target_sources(SandMan PRIVATE
+        Windows/FileHistoryWindow.cpp
+        Windows/RetainedVersionsCache.cpp
+        Windows/FileStateHistoryWidget.cpp
+        Windows/RegistryHistoryWindow.cpp
         Wizards/CleanupApplications.cpp
+        Windows/FileHistoryWindow.h
+        Windows/RetainedVersionsCache.h
+        Windows/FileStateHistoryWidget.h
+        Windows/RegistryHistoryWindow.h
         SbiePlusAPI_win.cpp
         ../../SandboxieTools/Common/verify.c
         Models/NtObjectModel.cpp

@@ -738,6 +738,38 @@ static QStringList ApplyBoxManifest(const QString& Root, const QString& Text)
 // Export
 //
 
+static QStringList ListBoxContent(const QString& rootPath, bool includeFileHistory,
+	bool includeRegistryHistory, bool includeFileStateHistory)
+{
+	QStringList fileList;
+	QDir root(rootPath);
+	if (!root.exists())
+		return fileList;
+
+	foreach(const QString& fileName,
+			root.entryList(QDir::Files | QDir::Hidden | QDir::System)) {
+		if (!includeFileHistory && fileName.compare(
+				"RetainedVersions.cache", Qt::CaseInsensitive) == 0)
+			continue;
+		fileList.append(fileName);
+	}
+
+	foreach(const QString& dirName,
+			root.entryList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+		if ((!includeFileHistory && dirName.compare("FileHistory", Qt::CaseInsensitive) == 0) ||
+			(!includeRegistryHistory && dirName.compare("RegistryHistory", Qt::CaseInsensitive) == 0) ||
+			(!includeFileStateHistory && dirName.compare("FileStateHistory", Qt::CaseInsensitive) == 0))
+			continue;
+
+		foreach(const QString& fileName,
+				ListDir(rootPath + "/" + dirName)) {
+			fileList.append(dirName + "/" + fileName);
+		}
+	}
+
+	return fileList;
+}
+
 static void ExportMultiBoxesAsync(const CSbieProgressPtr& pProgress, const QString& exportPath,
 	const QStringList& boxNames, const QMap<QString, QString>& boxRoots, const QMap<QString, QString>& boxConfigs,
 	bool exportGlobalConfig, const QString& globalConfig, const QVariantMap& params,
@@ -813,7 +845,9 @@ static void ExportMultiBoxesAsync(const CSbieProgressPtr& pProgress, const QStri
 			delete pManifestFile;
 #else
 		// Add all box files
-		QStringList FileList = ListDir(rootPath + "\\");
+		QStringList FileList = ListBoxContent(rootPath,
+			params["includeFileHistory"].toBool(), params["includeRegistryHistory"].toBool(),
+			params["includeFileStateHistory"].toBool());
 		for (const QString& File : FileList) {
 			if (pProgress->IsCanceled()) break;
 
@@ -944,8 +978,20 @@ void ExportMultiBoxes(QWidget* parent, const QList<CSandBoxPtr>& SandBoxes)
 		}
 	}
 
+	bool hasFileHistory = false;
+	bool hasRegistryHistory = false;
+	bool hasFileStateHistory = false;
+	for (const QString& boxName : selectedBoxes) {
+		CSandBoxPtr pBox = theAPI->GetBoxByName(boxName);
+		if (!pBox)
+			continue;
+		hasFileHistory |= pBox->HasFileHistory();
+		hasRegistryHistory |= pBox->HasRegistryHistory();
+		hasFileStateHistory |= pBox->HasFileStateHistory();
+	}
+
 	// 2. Compression options
-	CCompressDialog compDlg(parent);
+	CCompressDialog compDlg(parent, hasFileHistory, hasRegistryHistory, hasFileStateHistory);
 	if (mustEncrypt)
 		compDlg.SetMustEncrypt();
 	if (theGUI->SafeExec(&compDlg) != QDialog::Accepted)
@@ -1047,6 +1093,9 @@ void ExportMultiBoxes(QWidget* parent, const QList<CSandBoxPtr>& SandBoxes)
 		vParams["password"] = Password;
 	vParams["level"] = compDlg.GetLevel();
 	vParams["solid"] = compDlg.MakeSolid();
+	vParams["includeFileHistory"] = compDlg.IncludeFileHistory();
+	vParams["includeRegistryHistory"] = compDlg.IncludeRegistryHistory();
+	vParams["includeFileStateHistory"] = compDlg.IncludeFileStateHistory();
 	vParams["omit_wine"] = compDlg.OmitWineFiles();
 
 	if (exportSeparateFiles) {

@@ -186,23 +186,63 @@ CSandBoxPlus::~CSandBoxPlus()
 }
 
 
-void CSandBoxPlus::CopyBoxAsync(const CSbieProgressPtr& pProgress, const QString& SrcDir, const QString& DestDir)
+void CSandBoxPlus::CopyBoxAsync(const CSbieProgressPtr& pProgress, const QString& SrcDir, const QString& DestDir,
+	bool IncludeFileHistory, bool IncludeRegistryHistory, bool IncludeFileStateHistory)
 {
+#ifdef _WIN32
+	SB_STATUS Status = theAPI->BoxCopyFolder(pProgress, SrcDir, DestDir, IncludeFileHistory,
+		IncludeRegistryHistory, IncludeFileStateHistory);
+#else
 	SB_STATUS Status = theAPI->BoxCopyFolder(pProgress, SrcDir, DestDir);
+#endif
 
 	pProgress->Finish(Status);
 }
 
 SB_PROGRESS CSandBoxPlus::CopyBox(const QString& DestDir)
 {
+	return CopyBoxEx(DestDir, false, false, false);
+}
+
+static bool CSandBoxPlus_PathsOverlap(const QString& FirstPath, const QString& SecondPath)
+{
+	auto NormalizePath = [](const QString& Path) {
+		QString Normalized = QDir::cleanPath(QDir::fromNativeSeparators(Path));
+		QString Canonical = QFileInfo(Normalized).canonicalFilePath();
+		if (!Canonical.isEmpty())
+			Normalized = QDir::cleanPath(QDir::fromNativeSeparators(Canonical));
+		return Normalized.toCaseFolded();
+	};
+	QString First = NormalizePath(FirstPath);
+	QString Second = NormalizePath(SecondPath);
+	auto IsSameOrChild = [](const QString& Path, const QString& Parent) {
+		if (Path == Parent)
+			return true;
+		return Path.startsWith(Parent.endsWith('/') ? Parent : Parent + '/');
+	};
+	return IsSameOrChild(First, Second) || IsSameOrChild(Second, First);
+}
+
+SB_PROGRESS CSandBoxPlus::CopyBoxEx(const QString& DestDir, bool IncludeFileHistory,
+	bool IncludeRegistryHistory, bool IncludeFileStateHistory)
+{
 	if (theAPI->HasProcesses(m_Name))
 		return SB_ERR(SB_SnapIsRunning); // todo
+	if (GetFileRoot().isEmpty() || DestDir.isEmpty())
+		return SB_ERR(SB_PathFail);
+	if (CSandBoxPlus_PathsOverlap(GetFileRoot(), DestDir))
+		return SB_ERR((ESbieMsgCodes)SBX_FailedCopyDir, QVariantList() << GetFileRoot() << DestDir);
 
-	if (!IsInitialized())
+	const bool HasSelectedHistory =
+		(IncludeFileHistory && HasFileHistory()) ||
+		(IncludeRegistryHistory && HasRegistryHistory()) ||
+		(IncludeFileStateHistory && HasFileStateHistory());
+	if (!IsInitialized() && !HasSelectedHistory)
 		return SB_OK; // nothing to do
 
 	CSbieProgressPtr pProgress = CSbieProgressPtr(new CSbieProgress());
-	QtConcurrent::run(CSandBoxPlus::CopyBoxAsync, pProgress, GetFileRoot(), DestDir);
+	QtConcurrent::run(CSandBoxPlus::CopyBoxAsync, pProgress, GetFileRoot(), DestDir,
+		IncludeFileHistory, IncludeRegistryHistory, IncludeFileStateHistory);
 	return SB_PROGRESS(OP_ASYNC, pProgress);
 }
 
@@ -883,7 +923,7 @@ int	CSandBoxPlus::IsLeaderProgram(const QString& ProgName)
 	return FindInStrList(Programs, ProgName) != Programs.end() ? 1 : 0; 
 }
 
-SB_STATUS CSandBoxPlus::DeleteContentAsync(bool DeleteSnapshots, bool UseCurrentSnapshot)
+SB_STATUS CSandBoxPlus::DeleteContentAsync(const SDeleteContentOptions& Options, bool UseCurrentSnapshot)
 {
 	if (GetBool("NeverDelete", false))
 		return SB_ERR(SB_DeleteProtect);
@@ -898,7 +938,7 @@ SB_STATUS CSandBoxPlus::DeleteContentAsync(bool DeleteSnapshots, bool UseCurrent
 		AddJobToQueue(pJob);
 	}
 
-	CBoxJob* pJob = new CCleanUpJob(this, DeleteSnapshots, UseCurrentSnapshot);
+	CBoxJob* pJob = new CCleanUpJob(this, Options, UseCurrentSnapshot);
 	AddJobToQueue(pJob);
 
 	return SB_OK;

@@ -63,7 +63,8 @@ public:
 #ifdef _WIN32
 	// Sandboxie's answers to what the shared code asks of the API object,
 	// in SbiePlusAPI_win.cpp.
-	virtual SB_STATUS		BoxCopyFolder(const CSbieProgressPtr& pProgress, const QString& SourcePath, const QString& DestinationPath);
+	virtual SB_STATUS		BoxCopyFolder(const CSbieProgressPtr& pProgress, const QString& SourcePath, const QString& DestinationPath,
+		bool IncludeFileHistory = true, bool IncludeRegistryHistory = true, bool IncludeFileStateHistory = true);
 	virtual quint64			GetFileSizeOnDisk(const QString& Path);
 	virtual CSbieProgressPtr RunCommand(const QString& Command, bool bHidden);
 #endif
@@ -118,6 +119,8 @@ public:
 	virtual QString			GetBoxToolTip() const;
 
 	SB_PROGRESS				CopyBox(const QString& DestDir);
+	SB_PROGRESS				CopyBoxEx(const QString& DestDir, bool IncludeFileHistory, bool IncludeRegistryHistory,
+		bool IncludeFileStateHistory);
 
 	virtual void			UpdateDetails();
 
@@ -135,6 +138,8 @@ public:
 	virtual SB_PROGRESS		TakeSnapshot(const QString& Name)	{ BeginModifyingBox(); SB_PROGRESS Status = CSandBox::TakeSnapshot(Name); ConnectEndSlot(Status); return Status; }
 	virtual SB_PROGRESS		RemoveSnapshot(const QString& ID)	{ BeginModifyingBox(); SB_PROGRESS Status = CSandBox::RemoveSnapshot(ID); ConnectEndSlot(Status); return Status; }
 	virtual SB_PROGRESS		SelectSnapshot(const QString& ID)	{ BeginModifyingBox(); SB_PROGRESS Status = CSandBox::SelectSnapshot(ID); ConnectEndSlot(Status); return Status; }
+	SB_PROGRESS				SelectSnapshotEx(const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory = false) { BeginModifyingBox(); SB_PROGRESS Status = CSandBox::SelectSnapshotEx(ID, DeleteFileHistory, DeleteRegistryHistory, DeleteFileStateHistory); ConnectEndSlot(Status); return Status; }
+	SB_PROGRESS				CleanBoxExceptHistory(bool PreserveFileHistory, bool PreserveRegistryHistory, bool PreserveFileStateHistory) { BeginModifyingBox(); SB_PROGRESS Status = CSandBox::CleanBoxExceptHistory(PreserveFileHistory, PreserveRegistryHistory, PreserveFileStateHistory); ConnectEndSlot(Status); return Status; }
 
 #ifdef _WIN32
 	virtual SB_STATUS		ImBoxMount(const QString& Password = QString(), int iProtect = 0, bool bAutoUnmount = false) { BeginModifyingBox(); SB_STATUS Status = CSandBox::ImBoxMount(Password, iProtect, bAutoUnmount); ConnectEndSlot(Status); return Status; }
@@ -214,7 +219,7 @@ public:
 	class CRecoveryWindow*	m_pRecoveryWnd;
 
 	bool					IsBoxBusy(bool IncludeSizeScan = true) const { return (IncludeSizeScan && IsSizePending()) || !m_JobQueue.isEmpty(); }
-	SB_STATUS				DeleteContentAsync(bool DeleteSnapshots = true, bool UseCurrentSnapshot = false);
+	SB_STATUS				DeleteContentAsync(const SDeleteContentOptions& Options, bool UseCurrentSnapshot = false);
 
 	typedef SBoxLink SLink;
 
@@ -274,7 +279,8 @@ protected:
 	void					AddJobToQueue(CBoxJob* pJob);
 	void					StartNextJob();
 
-	static void				CopyBoxAsync(const CSbieProgressPtr& pProgress, const QString& SrcDir, const QString& DestDir);
+	static void				CopyBoxAsync(const CSbieProgressPtr& pProgress, const QString& SrcDir, const QString& DestDir,
+		bool IncludeFileHistory, bool IncludeRegistryHistory, bool IncludeFileStateHistory);
 
 	QList<QSharedPointer<CBoxJob>> m_JobQueue;
 

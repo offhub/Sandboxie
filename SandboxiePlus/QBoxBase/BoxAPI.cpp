@@ -152,13 +152,19 @@ SB_STATUS CBoxAPI::ReloadBoxes(bool bForceUpdate)
 
 void CBoxAPI::CommitIniChanges()
 {
+	CommitIniChangesEx();
+}
+
+SB_STATUS CBoxAPI::CommitIniChangesEx()
+{
 	bool bRemoved = m_IniWatcher.removePath(m_IniPath);
 			
-	SbieIniSet("", "", ""); // commit and refresh
+	SB_STATUS status = SbieIniSet("", "", ""); // commit and refresh
 
 	if (bRemoved) m_IniWatcher.addPath(m_IniPath);
 
 	m_bBoxesDirty = true;
+	return status;
 }
 
 QString CBoxAPI::SbieIniGet2(const QString& Section, const QString& Setting, quint32 Index, bool bWithGlobal, bool bNoExpand, bool withTemplates)
@@ -750,4 +756,23 @@ SB_STATUS CBoxAPI::ImBoxMount(CSandBox* pBox, const QString& Password, int iProt
 SB_STATUS CBoxAPI::ImBoxUnmount(CSandBox* pBox)
 {
 	return SB_ERR(BOX_NOT_SUPPORTED);
+}
+
+SB_PROGRESS CBoxAPI::BoxCleanBoxFoldersEx(CSandBox* pBox, const QStringList& BoxFolders, const QString& RemoveRoot)
+{
+	if (!RemoveRoot.isEmpty())
+		return SB_ERR(BOX_NOT_SUPPORTED);
+	return BoxCleanBoxFolders(pBox, BoxFolders);
+}
+
+SB_PROGRESS CBoxAPI::BoxSelectSnapshotEx(CSandBox* pBox, const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory)
+{
+	if (DeleteFileHistory || DeleteRegistryHistory || DeleteFileStateHistory)
+		return SB_ERR(BOX_NOT_SUPPORTED);
+	return BoxSelectSnapshot(pBox, ID);
+}
+
+SB_STATUS CBoxAPI::BoxCommitIniChangesEx(CSandBox* pBox)
+{
+	return CommitIniChangesEx();
 }

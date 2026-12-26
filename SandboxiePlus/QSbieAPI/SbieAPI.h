@@ -144,6 +144,9 @@ public:
 	virtual QString			GetRealPath(CSandBox* pBox, const QString& Path) override;
 
 	// What a box hands on to its API object, in Sandboxie/SandBox.cpp
+	virtual SB_PROGRESS	BoxCleanBoxFoldersEx(CSandBox* pBox, const QStringList& BoxFolders, const QString& RemoveRoot) override;
+	virtual SB_PROGRESS	BoxSelectSnapshotEx(CSandBox* pBox, const QString& ID, bool DeleteFileHistory, bool DeleteRegistryHistory, bool DeleteFileStateHistory) override;
+	virtual SB_STATUS	BoxCommitIniChangesEx(CSandBox* pBox) override;
 	virtual void			BoxInitConfig(CSandBox* pBox) override;
 	virtual void			BoxUpdateDetails(CSandBox* pBox) override;
 	virtual void			BoxOpenBox(CSandBox* pBox) override;

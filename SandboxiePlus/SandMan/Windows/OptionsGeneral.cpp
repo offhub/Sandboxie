@@ -143,6 +143,14 @@ void COptionsWindow::CreateGeneral()
 	ui.cmbAutoDeleteSnapshot->addItem(tr("Active snapshot"), "Current");
 	ui.cmbAutoDeleteSnapshot->addItem(tr("Default snapshot"), "Default");
 	ui.cmbAutoDeleteSnapshot->setToolTip(tr("Selects the snapshot restored by SandMan after automatic deletion. The active state may be the empty sandbox rather than a saved snapshot."));
+	ui.cmbAutoDeleteHistory->addItem(tr("Inherited or legacy behavior"), QString());
+	ui.cmbAutoDeleteHistory->addItem(tr("Preserve all history"), "None");
+	ui.cmbAutoDeleteHistory->addItem(tr("Delete retained file versions only"), "RetainedFiles");
+	ui.cmbAutoDeleteHistory->addItem(tr("Delete file-state history only"), "FileStates");
+	ui.cmbAutoDeleteHistory->addItem(tr("Delete both file histories"), "File");
+	ui.cmbAutoDeleteHistory->addItem(tr("Delete registry history only"), "Registry");
+	ui.cmbAutoDeleteHistory->addItem(tr("Delete all history"), "All");
+	ui.cmbAutoDeleteHistory->setToolTip(tr("Selects which histories SandMan deletes during automatic deletion. Legacy behavior preserves histories when snapshots are retained and deletes them otherwise."));
 	ui.btnAutoDeleteSnapshots->setIcon(CSandMan::GetIcon("Snapshots"));
 	connect(ui.btnAutoDeleteSnapshots, &QToolButton::clicked, this, [this]() {
 		auto pBox = m_pBox.objectCast<CSandBox>();
@@ -549,6 +557,7 @@ void COptionsWindow::CreateGeneral()
 	connect(ui.chkProtectBox, SIGNAL(clicked(bool)), this, SLOT(OnGeneralChanged()));
 	connect(ui.chkAutoEmpty, SIGNAL(clicked(bool)), this, SLOT(OnGeneralChanged()));
 	connect(ui.cmbAutoDeleteSnapshot, SIGNAL(currentIndexChanged(int)), this, SLOT(OnGeneralChanged()));
+	connect(ui.cmbAutoDeleteHistory, SIGNAL(currentIndexChanged(int)), this, SLOT(OnGeneralChanged()));
 
 	connect(ui.chkRawDiskRead, SIGNAL(clicked(bool)), this, SLOT(OnGeneralChanged()));
 	connect(ui.chkRawDiskNotify, SIGNAL(clicked(bool)), this, SLOT(OnGeneralChanged()));
@@ -914,6 +923,22 @@ void COptionsWindow::LoadGeneral()
 	else
 		AutoDeleteSnapshotTarget = theConf->GetBool("Options/UseAsyncBoxOps", false) ? "Default" : "Current";
 	ui.cmbAutoDeleteSnapshot->setCurrentIndex(ui.cmbAutoDeleteSnapshot->findData(AutoDeleteSnapshotTarget));
+	QString AutoDeleteHistoryMode = m_pBox->GetText("AutoDeleteHistoryMode", QString(), true, true, true);
+	if (AutoDeleteHistoryMode.compare("None", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "None";
+	else if (AutoDeleteHistoryMode.compare("RetainedFiles", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "RetainedFiles";
+	else if (AutoDeleteHistoryMode.compare("FileStates", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "FileStates";
+	else if (AutoDeleteHistoryMode.compare("File", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "File";
+	else if (AutoDeleteHistoryMode.compare("Registry", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "Registry";
+	else if (AutoDeleteHistoryMode.compare("All", Qt::CaseInsensitive) == 0)
+		AutoDeleteHistoryMode = "All";
+	else
+		AutoDeleteHistoryMode.clear();
+	ui.cmbAutoDeleteHistory->setCurrentIndex(ui.cmbAutoDeleteHistory->findData(AutoDeleteHistoryMode));
 
 	ui.chkRawDiskRead->setChecked(m_pBox->GetBool("AllowRawDiskRead", false));
 	ui.chkRawDiskNotify->setChecked(m_pBox->GetBool("NotifyDirectDiskAccess", false));
@@ -1155,6 +1180,11 @@ void COptionsWindow::SaveGeneral()
 	}
 	WriteAdvancedCheck(ui.chkAutoEmpty, "AutoDelete", "y", "");
 	WriteText("AutoDeleteSnapshotTarget", ui.cmbAutoDeleteSnapshot->currentData().toString());
+	QString AutoDeleteHistoryMode = ui.cmbAutoDeleteHistory->currentData().toString();
+	if (AutoDeleteHistoryMode.isEmpty())
+		m_pBox->DelValue("AutoDeleteHistoryMode");
+	else
+		WriteText("AutoDeleteHistoryMode", AutoDeleteHistoryMode);
 
 	WriteAdvancedCheck(ui.chkRawDiskRead, "AllowRawDiskRead", "y", "");
 	WriteAdvancedCheck(ui.chkRawDiskNotify, "NotifyDirectDiskAccess", "y", "");
@@ -1187,6 +1217,10 @@ void COptionsWindow::LoadCopyRules()
 		ParseAndAddCopyRule(Value, eCopyEmpty);
 	foreach(const QString & Value, m_pBox->GetTextList("CopyNewer", m_Template))
 		ParseAndAddCopyRule(Value, eCopyNewer);
+	foreach(const QString & Value, m_pBox->GetTextList("FileVersioningInclude", m_Template))
+		ParseAndAddCopyRule(Value, eKeepFileVersions);
+	foreach(const QString & Value, m_pBox->GetTextList("FileVersioningExclude", m_Template))
+		ParseAndAddCopyRule(Value, eKeepFileVersionsExclude);
 
 	foreach(const QString & Value, m_pBox->GetTextList("CopyAlwaysDisabled", m_Template))
 		ParseAndAddCopyRule(Value, eCopyAlways, true);
@@ -1196,6 +1230,10 @@ void COptionsWindow::LoadCopyRules()
 		ParseAndAddCopyRule(Value, eCopyEmpty, true);
 	foreach(const QString & Value, m_pBox->GetTextList("CopyNewerDisabled", m_Template))
 		ParseAndAddCopyRule(Value, eCopyNewer, true);
+	foreach(const QString & Value, m_pBox->GetTextList("FileVersioningIncludeDisabled", m_Template))
+		ParseAndAddCopyRule(Value, eKeepFileVersions, true);
+	foreach(const QString & Value, m_pBox->GetTextList("FileVersioningExcludeDisabled", m_Template))
+		ParseAndAddCopyRule(Value, eKeepFileVersionsExclude, true);
 
 	LoadCopyRulesTmpl();
 
@@ -1216,6 +1254,10 @@ void COptionsWindow::LoadCopyRulesTmpl(bool bUpdate)
 				ParseAndAddCopyRule(Value, eCopyEmpty, false, Template);
 			foreach(const QString & Value, m_pBox->GetTextListTmpl("CopyNewer", Template))
 				ParseAndAddCopyRule(Value, eCopyNewer, false, Template);
+			foreach(const QString & Value, m_pBox->GetTextListTmpl("FileVersioningInclude", Template))
+				ParseAndAddCopyRule(Value, eKeepFileVersions, false, Template);
+			foreach(const QString & Value, m_pBox->GetTextListTmpl("FileVersioningExclude", Template))
+				ParseAndAddCopyRule(Value, eKeepFileVersionsExclude, false, Template);
 		}
 	}
 	else if (bUpdate)
@@ -1237,10 +1279,12 @@ QString COptionsWindow::GetCopyActionStr(ECopyAction Action)
 {
 	switch (Action)
 	{
-	case eCopyAlways:	return tr("Always copy");
-	case eDontCopy:		return tr("Don't copy");
-	case eCopyEmpty:	return tr("Copy empty");
-	case eCopyNewer:	return tr("Copy newer");
+	case eCopyAlways:				return tr("Always copy");
+	case eDontCopy:					return tr("Don't copy");
+	case eCopyEmpty:				return tr("Copy empty");
+	case eCopyNewer:				return tr("Copy newer");
+	case eKeepFileVersions:			return tr("Keep file versions");
+	case eKeepFileVersionsExclude:	return tr("Exclude from file versions");
 	}
 	return "";
 }
@@ -1295,6 +1339,10 @@ void COptionsWindow::SaveCopyRules()
 	QList<QString> CopyEmptyDisabled;
 	QList<QString> CopyNewer;
 	QList<QString> CopyNewerDisabled;
+	QList<QString> KeepFileVersions;
+	QList<QString> KeepFileVersionsDisabled;
+	QList<QString> KeepFileVersionsExclude;
+	QList<QString> KeepFileVersionsExcludeDisabled;
 	for (int i = 0; i < ui.treeCopy->topLevelItemCount(); i++)
 	{
 		QTreeWidgetItem* pItem = ui.treeCopy->topLevelItem(i);
@@ -1314,6 +1362,8 @@ void COptionsWindow::SaveCopyRules()
 			case eDontCopy:		DontCopy.append(Pattern); break;
 			case eCopyEmpty:	CopyEmpty.append(Pattern); break;
 			case eCopyNewer:	CopyNewer.append(Pattern); break;
+			case eKeepFileVersions: KeepFileVersions.append(Pattern); break;
+			case eKeepFileVersionsExclude: KeepFileVersionsExclude.append(Pattern); break;
 			}
 		}
 		else {
@@ -1322,6 +1372,8 @@ void COptionsWindow::SaveCopyRules()
 			case eDontCopy:		DontCopyDisabled.append(Pattern); break;
 			case eCopyEmpty:	CopyEmptyDisabled.append(Pattern); break;
 			case eCopyNewer:	CopyNewerDisabled.append(Pattern); break;
+			case eKeepFileVersions: KeepFileVersionsDisabled.append(Pattern); break;
+			case eKeepFileVersionsExclude: KeepFileVersionsExcludeDisabled.append(Pattern); break;
 			}
 		}
 	}
@@ -1333,6 +1385,10 @@ void COptionsWindow::SaveCopyRules()
 	WriteTextList("CopyEmptyDisabled", CopyEmptyDisabled);
 	WriteTextList("CopyNewer", CopyNewer);
 	WriteTextList("CopyNewerDisabled", CopyNewerDisabled);
+	WriteTextList("FileVersioningInclude", KeepFileVersions);
+	WriteTextList("FileVersioningIncludeDisabled", KeepFileVersionsDisabled);
+	WriteTextList("FileVersioningExclude", KeepFileVersionsExclude);
+	WriteTextList("FileVersioningExcludeDisabled", KeepFileVersionsExcludeDisabled);
 
 	m_CopyRulesChanged = false;
 }
@@ -1350,7 +1406,18 @@ void COptionsWindow::OnCopyItemDoubleClicked(QTreeWidgetItem* pItem, int Column)
 	pMode->addItem(tr("Don't copy"), (int)eDontCopy);
 	pMode->addItem(tr("Copy empty"), (int)eCopyEmpty);
 	pMode->addItem(tr("Copy newer"), (int)eCopyNewer);
+	pMode->addItem(tr("Keep file versions"), (int)eKeepFileVersions);
+	pMode->addItem(tr("Exclude from file versions"), (int)eKeepFileVersionsExclude);
 	pMode->setCurrentIndex(pMode->findData(pItem->data(0, Qt::UserRole)));
+	connect(pMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		[this, pMode](int Index) {
+			if (pMode->itemData(Index).toInt() != eKeepFileVersions)
+				return;
+			QMessageBox::warning(this, "Sandboxie-Plus",
+				tr("Keeping file versions can cause high disk I/O and consume "
+					"significant storage space. Avoid broad rules on RAM disks or "
+					"encrypted disks, and make sure the storage has enough free space."));
+		});
 	ui.treeCopy->setItemWidget(pItem, 0, pMode);
 	m_pControlHelp->BindCombo(pMode, [pMode](int row) {
 		return QStringList{ CopyHelpSetting(pMode->itemData(row).toInt()) };
@@ -1587,6 +1654,8 @@ void COptionsWindow::OnGeneralChanged()
 	ui.lblAutoDeleteSnapshot->setEnabled(ui.chkAutoEmpty->isEnabled() && ui.chkAutoEmpty->isChecked());
 	ui.cmbAutoDeleteSnapshot->setEnabled(ui.chkAutoEmpty->isEnabled() && ui.chkAutoEmpty->isChecked());
 	ui.btnAutoDeleteSnapshots->setEnabled(ui.cmbAutoDeleteSnapshot->isEnabled() && !m_pBox.objectCast<CSandBox>().isNull());
+	ui.lblAutoDeleteHistory->setEnabled(ui.chkAutoEmpty->isEnabled() && ui.chkAutoEmpty->isChecked());
+	ui.cmbAutoDeleteHistory->setEnabled(ui.chkAutoEmpty->isEnabled() && ui.chkAutoEmpty->isChecked());
 
 	ui.chkOpenSpooler->setEnabled(!ui.chkBlockSpooler->isChecked() && !ui.chkNoSecurityIsolation->isChecked());
 	ui.chkPrintToFile->setEnabled(!ui.chkBlockSpooler->isChecked() && !ui.chkNoSecurityFiltering->isChecked());
