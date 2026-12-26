@@ -259,7 +259,7 @@ static void DnsManagerAddSource(QVector<DnsManagerSource>& sources,
 	sources.append(source);
 }
 
-static QVector<DnsManagerSource> DnsManagerBuildSources(CBoxAPI* api)
+static QVector<DnsManagerSource> DnsManagerBuildSources(CBoxAPI* api, const QString& requestedSource)
 {
 	QVector<DnsManagerSource> sources;
 	if (!api)
@@ -292,6 +292,12 @@ static QVector<DnsManagerSource> DnsManagerBuildSources(CBoxAPI* api)
 
 	QMap<QString, QStringList> templateReferences;
 	QSet<QString> dnsTemplates;
+	// An explicitly opened template may have neither assignments nor DNS rules yet.
+	if (requestedSource.startsWith("template:")) {
+		const QString name = requestedSource.mid(9);
+		templateNames.insert(name.toLower(), name);
+		dnsTemplates.insert(name.toLower());
+	}
 	for (auto it = templateNames.constBegin(); it != templateNames.constEnd(); ++it) {
 		const QString name = it.value();
 		QSharedPointer<CSbieIni> ini(new CSbieIni("Template_" + name, api));
@@ -1918,7 +1924,7 @@ public:
 		setWindowModality(Qt::NonModal);
 		setMinimumSize(1160, 650);
 		resize(1540, 900);
-		m_sources = DnsManagerBuildSources(api);
+		m_sources = DnsManagerBuildSources(api, initialSource);
 		m_customPresets = DnsManagerParsePresets(theConf->GetStringList(kDnsManagerPresetKey));
 		m_originalPresets = DnsManagerSerializePresets(m_customPresets);
 
@@ -2123,10 +2129,7 @@ public:
 
 		LoadRules();
 		const int initialIndex = FindSource(initialSource);
-		if (initialIndex >= 0)
-			m_sourceFilter->setCurrentIndex(initialIndex + 1);
-		else if (!m_sources.isEmpty())
-			m_sourceFilter->setCurrentIndex(1);
+		m_sourceFilter->setCurrentIndex(initialIndex + 1);
 		const bool restoredColumns = m_tree->header()->restoreState(theConf->GetBlob(kDnsManagerColumnsKey));
 		m_tree->setSortingEnabled(true);
 		if (!restoredColumns)
@@ -2148,6 +2151,8 @@ public:
 		const int source = FindSource(sourceKey);
 		if (source >= 0)
 			m_sourceFilter->setCurrentIndex(source + 1);
+		else
+			RefreshSources(sourceKey);
 		if (windowState() & Qt::WindowMinimized)
 			setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
 		show();
@@ -2733,8 +2738,9 @@ private:
 				desired[sourceIndex].insert(setting, activeValues);
 				desired[sourceIndex].insert(setting + "Disabled", parkedValues);
 			}
-			const bool msQuicEnabled = DnsManagerHasEnabledMsQuic(desired[sourceIndex].value("FilterMsQuic"));
-			if (msQuicEnabled && m_api && m_sources[sourceIndex].writable) {
+			const QStringList msQuic = desired[sourceIndex].value("FilterMsQuic");
+			if (m_api && m_sources[sourceIndex].writable && msQuic != m_snapshots[sourceIndex].value("FilterMsQuic")
+				&& DnsManagerHasEnabledMsQuic(msQuic)) {
 				const QStringList architectures = QStringList() << "x86" << "x64" << "arm64";
 				for (int i = 0; i < architectures.size(); ++i) {
 					const QString injectSetting = kDnsManagerInjectSettings[i];
@@ -3434,21 +3440,23 @@ private:
 		}
 	}
 
-	void RefreshSources()
+	void RefreshSources(QString selectedKey = QString())
 	{
 		if (HasUserChanges() && QMessageBox::question(this, COptionsWindow::tr("DNS Configuration Manager"),
 			COptionsWindow::tr("Discard unapplied changes and reload DNS settings?"), QMessageBox::Yes | QMessageBox::No,
 			QMessageBox::No) != QMessageBox::Yes)
 			return;
-		const QString selectedKey = SelectedSource() >= 0 && SelectedSource() < m_sources.size()
-			? m_sources[SelectedSource()].key : QString();
-		m_sources = DnsManagerBuildSources(m_api);
+		if (selectedKey.isEmpty() && SelectedSource() >= 0 && SelectedSource() < m_sources.size()) {
+			const DnsManagerSource& selected = m_sources[SelectedSource()];
+			selectedKey = selected.key.startsWith("template:") ? "template:" + selected.ini->GetName().mid(9) : selected.key;
+		}
+		m_sources = DnsManagerBuildSources(m_api, selectedKey);
 		QSignalBlocker sourceBlocker(m_sourceFilter);
 		m_sourceFilter->clear();
 		m_sourceFilter->addItem(COptionsWindow::tr("All sources"), -1);
 		for (int i = 0; i < m_sources.size(); ++i) m_sourceFilter->addItem(m_sources[i].label, i);
 		const int source = FindSource(selectedKey);
-		m_sourceFilter->setCurrentIndex(source >= 0 ? source + 1 : (m_sources.isEmpty() ? 0 : 1));
+		m_sourceFilter->setCurrentIndex(source + 1);
 		m_customPresets = DnsManagerParsePresets(theConf->GetStringList(kDnsManagerPresetKey));
 		LoadRules();
 		sourceBlocker.unblock();
@@ -3493,11 +3501,16 @@ private:
 		const QVector<QMap<QString, QStringList> > desired = BuildDesiredLists();
 		struct Change { int source; QString key; QStringList before; QStringList after; };
 		QVector<Change> changes;
+		auto matches = [this](int source, const QString& key, const QStringList& expected) {
+			qint32 status = 0;
+			const QStringList actual = m_sources[source].ini->GetTextList(key, false, false, false, &status);
+			return status == 0 && actual == expected;
+		};
 		for (int sourceIndex = 0; sourceIndex < m_sources.size(); ++sourceIndex) {
 			for (auto it = desired[sourceIndex].constBegin(); it != desired[sourceIndex].constEnd(); ++it) {
 				const QStringList before = m_snapshots[sourceIndex].value(it.key());
 				if (before == it.value()) continue;
-				if (m_sources[sourceIndex].ini->GetTextList(it.key(), false) != before) {
+				if (!matches(sourceIndex, it.key(), before)) {
 					QMessageBox::warning(this, COptionsWindow::tr("DNS Configuration Manager"),
 						COptionsWindow::tr("The setting %1 in %2 changed outside this window. Refresh before applying to avoid overwriting it.").arg(it.key(), m_sources[sourceIndex].label));
 					return false;
@@ -3511,22 +3524,45 @@ private:
 			}
 		}
 
-		for (int i = 0; i < m_sources.size(); ++i)
-			m_sources[i].ini->SetRefreshOnChange(false);
+		// Ordinary sources share the service INI. Each portable box buffers its own file.
+		bool sharedIni = false;
+		QList<CSandBoxPtr> portableBoxes;
+		auto commit = [&](bool rollback) {
+			SB_STATUS status = SB_OK;
+			if (sharedIni)
+				status = m_api->CommitIniChangesEx();
+			for (const CSandBoxPtr& box : portableBoxes) {
+				if (!status && !rollback)
+					break;
+				SB_STATUS result = box->CommitIniChangesEx();
+				if (!result)
+					status = result;
+			}
+			return status;
+		};
 		QVector<int> attempted;
 		SB_STATUS failure = SB_OK;
 		for (int i = 0; i < changes.size(); ++i) {
 			const Change& change = changes[i];
+			if (i == 0 || changes[i - 1].source != change.source) {
+				const auto& ini = m_sources[change.source].ini;
+				ini->SetRefreshOnChange(false);
+				CSandBoxPtr box = qSharedPointerDynamicCast<CSandBox>(ini);
+				if (box && box->IsPortable())
+					portableBoxes.append(box);
+				else
+					sharedIni = true;
+			}
 			failure = m_sources[change.source].ini->RestoreTextList(change.key, change.after);
 			attempted.append(i);
 			if (!failure)
 				break;
 		}
 		if (failure && !changes.isEmpty()) {
-			failure = m_api->CommitIniChangesEx();
+			failure = commit(false);
 			if (failure) {
 				for (const Change& change : changes) {
-					if (m_sources[change.source].ini->GetTextList(change.key, false) != change.after) {
+					if (!matches(change.source, change.key, change.after)) {
 						failure = SB_ERR(SB_ConfigFailed);
 						break;
 					}
@@ -3540,12 +3576,12 @@ private:
 				if (!m_sources[change.source].ini->RestoreTextList(change.key, change.before))
 					rollbackFailed = true;
 			}
-			for (int i = 0; i < m_sources.size(); ++i) m_sources[i].ini->SetRefreshOnChange(true);
-			if (!m_api->CommitIniChangesEx())
+			if (!commit(true))
 				rollbackFailed = true;
 			for (int i : attempted) {
 				const Change& change = changes[i];
-				if (m_sources[change.source].ini->GetTextList(change.key, false) != change.before)
+				m_sources[change.source].ini->SetRefreshOnChange(true);
+				if (!matches(change.source, change.key, change.before))
 					rollbackFailed = true;
 			}
 			QString message = COptionsWindow::tr("Failed to save DNS settings. Your edits have been kept in this window.");
@@ -3553,7 +3589,8 @@ private:
 			QMessageBox::critical(this, COptionsWindow::tr("DNS Configuration Manager"), message);
 			return false;
 		}
-		for (int i = 0; i < m_sources.size(); ++i) m_sources[i].ini->SetRefreshOnChange(true);
+		for (const Change& change : changes)
+			m_sources[change.source].ini->SetRefreshOnChange(true);
 
 		if (DnsManagerSerializePresets(m_customPresets) != m_originalPresets) {
 			if (!theConf->SetValue(kDnsManagerPresetKey, DnsManagerSerializePresets(m_customPresets))) {
@@ -3673,7 +3710,7 @@ void COptionsWindow::OnManageDns()
 	if (section.compare("GlobalSettings", Qt::CaseInsensitive) == 0)
 		initialSource = "global";
 	else if (m_Template)
-		initialSource = "template:" + section.mid(9).toLower();
+		initialSource = "template:" + section.mid(9);
 	else
 		initialSource = "box:" + section.toLower();
 	if (g_pDnsManagerDialog) {

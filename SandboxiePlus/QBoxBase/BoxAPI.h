@@ -334,6 +334,7 @@ protected:
 	virtual SB_STATUS		GetProcessInfo(quint32 ProcessId, quint32* pParentId = NULL, quint32* pInfo = NULL, bool* pSuspended = NULL, QString* pImagePath = NULL, QString* pCommandLine = NULL, QString* pWorkingDir = NULL);
 
 	virtual void			run();
+	virtual SB_STATUS		BoxCommitIniChangesEx(CSandBox*) { return CommitIniChangesEx(); }
 
 	QMap<QString, CSandBoxPtr> m_SandBoxes;
 	QMap<quint32, CBoxedProcessPtr> m_BoxedProxesses;
