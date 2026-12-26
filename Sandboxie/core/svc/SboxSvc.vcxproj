@@ -540,6 +540,7 @@
     <ClCompile Include="netapiserver.cpp" />
     <ClCompile Include="pipeserver.cpp" />
     <ClCompile Include="ProcessServer.cpp" />
+    <ClCompile Include="RegistryHistory.cpp" />
     <ClCompile Include="HistoryPath.cpp" />
     <ClCompile Include="FileStateHistory.cpp" />
     <ClCompile Include="proxyhandle.cpp" />
@@ -627,6 +628,7 @@
     <ClInclude Include="iphlpwire.h" />
     <ClInclude Include="misc.h" />
     <ClInclude Include="MountManager.h" />
+    <ClInclude Include="RegistryHistory.h" />
     <ClInclude Include="HistoryPath.h" />
     <ClInclude Include="FileStateHistory.h" />
     <ClInclude Include="MountManagerWire.h" />

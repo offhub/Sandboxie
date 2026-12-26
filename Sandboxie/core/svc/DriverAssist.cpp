@@ -36,6 +36,7 @@
 #include "core/drv/api_defs.h"
 #include "sbieiniserver.h"
 #include "MountManager.h"
+#include "RegistryHistory.h"
 #include "HistoryPath.h"
 #include "FileStateHistory.h"
 #include "GuiWire.h"
@@ -1363,6 +1364,7 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
     InitializeObjectAttributes(&attributes, &root, OBJ_CASE_INSENSITIVE, NULL, NULL);
     LONG rc = NtOpenKey(&key, KEY_READ, &attributes);
     bool hadHive = rc == 0;
+    REGISTRY_HISTORY_CAPTURE capture;
 
     if (rc == STATUS_OBJECT_NAME_NOT_FOUND || rc == STATUS_OBJECT_PATH_NOT_FOUND)
         rc = 0;
@@ -1373,6 +1375,10 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
         rc = CheckHiveBackingPath(info.root, info.hive_path);
 
         if (rc == 0) {
+            // Stale/startup cleanup must not manufacture a new close generation
+            // or write history through an obsolete drive-letter mapping.
+            if (info.recovery != HIVE_RECOVERY_STALE)
+                RegistryHistory_Prepare(info.boxname, info.root, capture);
             unloadAttempted = true;
             for (ULONG attempt = 0; attempt < 25; ++attempt) {
                 rc = NtUnloadKey(&attributes);
@@ -1394,12 +1400,14 @@ bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
 
     if (rc == 0) {
         if (hadHive && info.recovery != HIVE_RECOVERY_STALE) {
+            RegistryHistory_Commit(info.boxname, capture);
             FileStateHistory_Capture(info.boxname, info.root);
         }
         MountManager::GetInstance()->ReleaseBoxRoot(info.root, false, info.session_id);
         HistoryPath_Forget(info.root);
     }
     else {
+        RegistryHistory_Discard(capture);
         if (!unloadAttempted || rc != STATUS_CANNOT_DELETE)
             SbieApi_LogEx(info.session_id, 2208, L"[%08X] %S", rc, info.root);
     }
@@ -1485,6 +1493,7 @@ void DriverAssist::UnmountHive(void *_msg)
         UNICODE_STRING root_uni;
         OBJECT_ATTRIBUTES root_objattrs;
         HANDLE root_key;
+        REGISTRY_HISTORY_CAPTURE historyCapture;
 
         SbieApi_GetUnmountHive(root_path);
         if (! root_path[0])
@@ -1494,6 +1503,7 @@ void DriverAssist::UnmountHive(void *_msg)
         rootGuard.Acquire(GetHiveRootLock(root_path));
         // Legacy dequeue is destructive. Never leave retries past this close.
         ApplyHiveRegistrations(root_path, false);
+        RegistryHistory_Prepare(msg->boxname, root_path, historyCapture);
 
         RtlInitUnicodeString(&root_uni, root_path);
         InitializeObjectAttributes(&root_objattrs,
@@ -1519,6 +1529,7 @@ void DriverAssist::UnmountHive(void *_msg)
 
         if (rc == 0) {
 
+            RegistryHistory_Commit(msg->boxname, historyCapture);
             FileStateHistory_Capture(msg->boxname, root_path);
 
             //
@@ -1526,6 +1537,10 @@ void DriverAssist::UnmountHive(void *_msg)
             //
 
             MountManager::GetInstance()->ReleaseBoxRoot(root_path, false, msg->session_id);
+            HistoryPath_Forget(root_path);
+        }
+        else {
+            RegistryHistory_Discard(historyCapture);
         }
 
         if (rc != 0)

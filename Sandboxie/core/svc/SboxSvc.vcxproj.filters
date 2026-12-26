@@ -23,6 +23,9 @@
     <ClCompile Include="DriverAssistStart.cpp">
       <Filter>DriverAssist</Filter>
     </ClCompile>
+    <ClCompile Include="RegistryHistory.cpp">
+      <Filter>DriverAssist</Filter>
+    </ClCompile>
     <ClCompile Include="HistoryPath.cpp">
       <Filter>DriverAssist</Filter>
     </ClCompile>
@@ -107,6 +110,9 @@
     <ClInclude Include="misc.h" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="DriverAssist.h">
+      <Filter>DriverAssist</Filter>
+    </ClInclude>
+    <ClInclude Include="RegistryHistory.h">
       <Filter>DriverAssist</Filter>
     </ClInclude>
     <ClInclude Include="HistoryPath.h">
