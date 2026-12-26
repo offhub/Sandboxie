@@ -22,6 +22,7 @@
 #include "stdafx.h"
 
 #include "MountManager.h"
+#include "DriverAssist.h"
 #include "ProcessServer.h"
 #include "core/drv/api_defs.h"
 #include "MountManagerWire.h"
@@ -213,11 +214,169 @@ static bool ImBox_IsTailTerminated(const MSG_HEADER *msg, const WCHAR *pTail)
 //---------------------------------------------------------------------------
 
 
+MSG_HEADER *MountManager::HandleHiveRequest(const IMBOX_HIVE_OWNERS_REQ* req, HANDLE idProcess)
+{
+    const bool retry = req->h.msgid == MSGID_IMBOX_RETRY_HIVE;
+    const bool collision = req->h.msgid == MSGID_IMBOX_COLLISION_HIVE;
+    const auto* mounted = req->h.msgid == MSGID_IMBOX_HIVE_OWNERS && req->h.length == sizeof(IMBOX_MOUNT_HIVE_OWNERS_REQ)
+        ? (const IMBOX_MOUNT_HIVE_OWNERS_REQ*)req : nullptr;
+    if ((mounted && !ImBox_IsFieldTerminated(mounted->mounted, _countof(mounted->mounted))) ||
+            req->h.length != (mounted ? sizeof(*mounted) : collision ? sizeof(IMBOX_COLLISION_HIVE_REQ) :
+            retry ? sizeof(IMBOX_RETRY_HIVE_REQ) : sizeof(*req)) ||
+            !ImBox_IsFieldTerminated(req->boxname, BOXNAME_COUNT - 1) ||
+            !ImBox_IsFieldTerminated(req->reg_root, _countof(req->reg_root)) ||
+            !ImBox_IsFieldTerminated(req->file_root, _countof(req->file_root)))
+        return SHORT_REPLY(ERROR_INVALID_PARAMETER);
+
+    HANDLE caller = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        FALSE, (DWORD)(ULONG_PTR)idProcess);
+    if (!caller)
+        return SHORT_REPLY(ERROR_ACCESS_DENIED);
+
+    // Resolve the caller's enabled box, never a client-selected registry key.
+    WCHAR fileRoot[2048] = {};
+    WCHAR keyRoot[MAX_REG_ROOT_LEN] = {};
+    auto matches = [&](ULONG& flags) {
+        if (WaitForSingleObject(caller, 0) != WAIT_TIMEOUT ||
+                SbieApi_QueryProcess(idProcess, NULL, NULL, NULL, NULL) != STATUS_INVALID_CID)
+            return false;
+        UNICODE_STRING64 file = { 0, sizeof(fileRoot), (ULONG64)(ULONG_PTR)fileRoot };
+        UNICODE_STRING64 key = { 0, sizeof(keyRoot), (ULONG64)(ULONG_PTR)keyRoot };
+        LONG rc = SbieApi_Call(API_QUERY_BOX_HIVE_FOR_PROCESS, 5, (ULONG_PTR)req->boxname,
+            (ULONG_PTR)&file, (ULONG_PTR)&key, (ULONG_PTR)&flags, (ULONG_PTR)caller);
+        return rc == 0 && file.Length && key.Length &&
+            (collision || mounted ? flags == BOX_HIVE_OTHER : !(flags & (BOX_HIVE_BUSY | BOX_HIVE_OTHER))) &&
+            _wcsicmp(fileRoot, req->file_root) == 0 && _wcsicmp(keyRoot, req->reg_root) == 0;
+    };
+
+    ULONG flags = 0, confirmed = 0;
+    if (req->h.msgid == MSGID_IMBOX_UNLOAD_UNTRACKED_HIVE) {
+        ULONG result = ERROR_ACCESS_DENIED;
+        // Unlike a retry, this operation has no driver-owned mount record.
+        if (matches(flags) && !flags && PipeServer::IsCallerAdmin())
+            result = DriverAssist::UnloadUntrackedHive(caller, req->boxname, keyRoot, fileRoot);
+        CloseHandle(caller);
+        return SHORT_REPLY(result);
+    }
+    if (collision) {
+        const auto* request = (const IMBOX_COLLISION_HIVE_REQ*)req;
+        const ULONG64 cookie = ((ULONG64)request->retry.cookie_high << 32) | request->retry.cookie_low;
+        __declspec(align(8)) API_HIVE_RECOVERY_INFO info = {};
+        info.version = HIVE_RECOVERY_VERSION;
+        // Probe is read-only. Only an authorized request can consume the one-use cookie.
+        const bool eligible = ImBox_IsFieldTerminated(request->mounted, _countof(request->mounted)) &&
+            matches(flags) && (!cookie || PipeServer::IsCallerSigned() || PipeServer::IsCallerAdmin()) &&
+            ProcessIdToSessionId((DWORD)(ULONG_PTR)idProcess, &info.session_id) &&
+            wcscpy_s(info.boxname, req->boxname) == 0 && wcscpy_s(info.root, keyRoot) == 0 &&
+            wcscpy_s(info.hive_path, request->mounted) == 0 &&
+            SbieApi_Call(API_HIVE_RECOVERY, 4, (ULONG_PTR)HIVE_RECOVERY_PROBE_COLLISION,
+                &info, (ULONG_PTR)sizeof(info), (ULONG_PTR)caller) == 0 &&
+            info.cookie && (!cookie || info.cookie == cookie) &&
+            DriverAssist::CheckHiveBackingPath(info.root, info.hive_path) == 0 && matches(confirmed);
+        if (!eligible || cookie) {
+            const bool accepted = eligible && SbieApi_Call(API_HIVE_RECOVERY, 4,
+                (ULONG_PTR)HIVE_RECOVERY_RETRY_COLLISION, &info, (ULONG_PTR)sizeof(info), (ULONG_PTR)caller) == 0;
+            CloseHandle(caller);
+            return SHORT_REPLY(accepted ? ERROR_SUCCESS : ERROR_ACCESS_DENIED);
+        }
+        CloseHandle(caller);
+        auto* reply = (IMBOX_COLLISION_HIVE_RPL*)LONG_REPLY(sizeof(IMBOX_COLLISION_HIVE_RPL));
+        if (!reply)
+            return SHORT_REPLY(ERROR_NOT_ENOUGH_MEMORY);
+        reply->h.status = ERROR_SUCCESS;
+        reply->cookie_low = (ULONG)info.cookie;
+        reply->cookie_high = (ULONG)(info.cookie >> 32);
+        return &reply->h;
+    }
+    if (retry) {
+        const IMBOX_RETRY_HIVE_REQ* request = (const IMBOX_RETRY_HIVE_REQ*)req;
+        __declspec(align(8)) API_HIVE_RECOVERY_INFO info = {};
+        info.version = HIVE_RECOVERY_VERSION;
+        info.cookie = ((ULONG64)request->cookie_high << 32) | request->cookie_low;
+        ULONG result = ERROR_ACCESS_DENIED;
+        if (info.cookie && matches(flags) && flags == (BOX_HIVE_TRACKED | BOX_HIVE_STOPPED) &&
+                (PipeServer::IsCallerSigned() || PipeServer::IsCallerAdmin()) &&
+                ProcessIdToSessionId((DWORD)(ULONG_PTR)idProcess, &info.session_id)) {
+            result = ERROR_BUSY;
+            if (wcscpy_s(info.boxname, req->boxname) == 0 && wcscpy_s(info.root, keyRoot) == 0 &&
+                    wcslen(fileRoot) + _countof(L"\\RegHive") <= _countof(info.hive_path) &&
+                    wcscpy_s(info.hive_path, fileRoot) == 0 && wcscat_s(info.hive_path, L"\\RegHive") == 0 &&
+                    DriverAssist::CheckHiveBackingPath(info.root, info.hive_path) == 0 &&
+                    matches(confirmed) && flags == confirmed &&
+                    SbieApi_Call(API_HIVE_RECOVERY, 3, (ULONG_PTR)HIVE_RECOVERY_RETRY,
+                        &info, (ULONG_PTR)sizeof(info)) == 0)
+                result = ERROR_SUCCESS;
+        }
+        CloseHandle(caller);
+        return SHORT_REPLY(result);
+    }
+    ULONG pids[32] = {};
+    ULONG count = 0;
+    if (matches(flags)) {
+        // A matching hive can outlive the driver that originally tracked it.
+        std::wstring hivePath = std::wstring(fileRoot) + L"\\RegHive";
+        // Bind an alias to this session's mount and driver record on both sides
+        // of the owner snapshot. Never query a path chosen by the pipe client.
+        std::shared_ptr<BOX_MOUNT> original;
+        auto verifyMount = [&](ULONG& state) {
+            ULONG session;
+            if (!ProcessIdToSessionId((DWORD)(ULONG_PTR)idProcess, &session))
+                return false;
+            WCHAR observed[2048] = {};
+            const std::wstring root(keyRoot);
+            EnterCriticalSection(&m_CritSec);
+            auto it = m_RootMap.find(root);
+            auto mount = it != m_RootMap.end() && it->second->session_id == session
+                ? it->second->Mount : nullptr;
+            const WCHAR* folder = mount == m_RamDisk ? req->boxname : SBIEDISK_LABEL;
+            const bool valid = mount && !mount->Unmounting && !mount->NtPath.empty() &&
+                mount->NtPath.size() + 1 + wcslen(folder) + _countof(L"\\RegHive") <= _countof(observed) &&
+                (!original || original == mount) && !wcscpy_s(observed, mount->NtPath.c_str()) &&
+                !wcscat_s(observed, L"\\") && !wcscat_s(observed, folder) &&
+                !wcscat_s(observed, L"\\RegHive");
+            LeaveCriticalSection(&m_CritSec);
+            if (!valid || _wcsicmp(observed, mounted->mounted))
+                return false;
+
+            original = mount;
+            hivePath = observed;
+            UNICODE_STRING64 file = { (USHORT)(hivePath.size() * sizeof(WCHAR)), sizeof(observed), (ULONG64)(ULONG_PTR)observed };
+            UNICODE_STRING64 key = { 0, sizeof(keyRoot), (ULONG64)(ULONG_PTR)keyRoot };
+            return SbieApi_Call(API_QUERY_BOX_HIVE_MOUNT_FOR_PROCESS, 5, (ULONG_PTR)req->boxname,
+                (ULONG_PTR)&file, (ULONG_PTR)&key, (ULONG_PTR)&state, (ULONG_PTR)caller) == 0 &&
+                file.Length && key.Length && !_wcsicmp(observed, fileRoot) && !_wcsicmp(keyRoot, req->reg_root) &&
+                (state & BOX_HIVE_TRACKED) && !(state & (BOX_HIVE_OTHER | BOX_HIVE_BUSY));
+        };
+        ULONG before = 0, after = 0;
+        if (!mounted || verifyMount(before))
+            count = DriverAssist::QueryHiveOwners(keyRoot, hivePath.c_str(), pids, _countof(pids));
+        if (count && (!matches(confirmed) || flags != confirmed ||
+                (mounted && (!verifyMount(after) || before != after))))
+            count = 0;
+    }
+    CloseHandle(caller);
+    if (!count)
+        return SHORT_REPLY(ERROR_NOT_FOUND);
+
+    IMBOX_HIVE_OWNERS_RPL* reply = (IMBOX_HIVE_OWNERS_RPL*)LONG_REPLY(sizeof(IMBOX_HIVE_OWNERS_RPL));
+    if (!reply)
+        return SHORT_REPLY(ERROR_NOT_ENOUGH_MEMORY);
+    reply->h.status = ERROR_SUCCESS;
+    reply->count = count;
+    memcpy(reply->pids, pids, sizeof(reply->pids));
+    return &reply->h;
+}
+
+
 MSG_HEADER *MountManager::Handler(void *_this, MSG_HEADER *msg)
 {
     MountManager *pThis = (MountManager *)_this;
 
     HANDLE idProcess = (HANDLE)(ULONG_PTR)PipeServer::GetCallerProcessId();
+
+    if (msg->msgid == MSGID_IMBOX_HIVE_OWNERS || msg->msgid == MSGID_IMBOX_RETRY_HIVE ||
+            msg->msgid == MSGID_IMBOX_UNLOAD_UNTRACKED_HIVE || msg->msgid == MSGID_IMBOX_COLLISION_HIVE)
+        return pThis->HandleHiveRequest((const IMBOX_HIVE_OWNERS_REQ*)msg, idProcess);
 
     if (0 == SbieApi_QueryProcess(idProcess, NULL, NULL, NULL, NULL))
         return SHORT_REPLY(STATUS_ACCESS_DENIED);

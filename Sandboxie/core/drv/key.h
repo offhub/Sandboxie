@@ -37,6 +37,7 @@ BOOLEAN Key_Init(void);
 void Key_Unload(void);
 
 BOOLEAN Key_MountHive(PROCESS *proc);
+BOOLEAN Key_HiveRecoveryBusy(PROCESS *proc);
 
 void Key_UnmountHive(PROCESS *proc);
 

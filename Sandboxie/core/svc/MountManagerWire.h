@@ -158,4 +158,48 @@ typedef struct tagIMBOX_UPDATE_REQ    IMBOX_UPDATE_REQ;
 typedef struct tagIMBOX_UPDATE_RPL    IMBOX_UPDATE_RPL;
 
 
+// Expected roots are comparison values only, never query targets.
+struct IMBOX_HIVE_OWNERS_REQ
+{
+	MSG_HEADER h;
+	WCHAR boxname[BOXNAME_COUNT];
+	WCHAR reg_root[MAX_REG_ROOT_LEN];
+	WCHAR file_root[2048];
+};
+
+// Longer owner query only. The observed backing file is a comparison value.
+struct IMBOX_MOUNT_HIVE_OWNERS_REQ
+{
+	struct IMBOX_HIVE_OWNERS_REQ target;
+	WCHAR mounted[2048];
+};
+
+struct IMBOX_RETRY_HIVE_REQ
+{
+	struct IMBOX_HIVE_OWNERS_REQ target;
+	ULONG cookie_low;
+	ULONG cookie_high;
+};
+
+// A zero cookie only queries eligibility. The mounted path is a comparison value.
+struct IMBOX_COLLISION_HIVE_REQ
+{
+	struct IMBOX_RETRY_HIVE_REQ retry;
+	WCHAR mounted[2048];
+};
+
+struct IMBOX_COLLISION_HIVE_RPL
+{
+	MSG_HEADER h;
+	ULONG cookie_low;
+	ULONG cookie_high;
+};
+
+struct IMBOX_HIVE_OWNERS_RPL
+{
+	MSG_HEADER h;
+	ULONG count;
+	ULONG pids[32];
+};
+
 #endif  // _MY_MOUNTMANAGERWIRE_H

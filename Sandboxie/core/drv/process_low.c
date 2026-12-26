@@ -22,6 +22,7 @@
 
 
 #include "process.h"
+#include "key.h"
 #include "api.h"
 #include "util.h"
 #include "conf.h"
@@ -100,6 +101,7 @@ _FX BOOLEAN Process_Low_Inject(
     ULONG_PTR is_wow64 = 0;
     NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN done = FALSE;
+    BOOLEAN hive_busy = FALSE;
     KIRQL irql;
 
     //
@@ -172,14 +174,22 @@ _FX BOOLEAN Process_Low_Inject(
 
         LARGE_INTEGER time;
         ULONG retries = 0;
+        ULONG64 hive_deadline = 0;
 
-        while ((retries < 40 * 3) && (! Driver_Unloading)) {
+        while ((retries < 40 * 3 || hive_busy) && !Driver_Unloading) {
 
+            // Check ownership once more after the deadline, under the locks.
+            BOOLEAN expired = hive_deadline && KeQueryInterruptTime() >= hive_deadline;
+            hive_busy = FALSE;
             proc = Process_Find(process_id, &irql);
 
             if (proc && proc->create_time == create_time) {
 
-                done = proc->sbielow_loaded || proc->terminated;
+                // Wait at startup, not in the image callback. A
+                // published process prevents any subsequent claim of its root.
+                hive_busy = !bHostInject && !proc->terminated &&
+                    proc->sbielow_loaded && Key_HiveRecoveryBusy(proc);
+                done = (proc->sbielow_loaded || proc->terminated) && !hive_busy;
 
                 if (! is_wow64)
                     proc->ntdll32_base = -1;
@@ -188,8 +198,20 @@ _FX BOOLEAN Process_Low_Inject(
             ExReleaseResourceLite(Process_ListLock);
             KeLowerIrql(irql);
 
-            if (done)
+            if (done || expired)
                 break;
+
+            if (hive_busy) {
+                // Other injections signal Process_Low_Event. They must not
+                // consume the grace period for an already injected process.
+                if (!hive_deadline)
+                    hive_deadline = KeQueryInterruptTime() + SECONDS(30);
+                time.QuadPart = -(SECONDS(1) / 10);
+                KeDelayExecutionThread(KernelMode, FALSE, &time);
+                continue;
+            }
+            if (hive_deadline)
+                break; // The process disappeared while waiting for recovery.
 
             time.QuadPart = -(SECONDS(1) / 4); // 250ms*40 = 10s
             KeWaitForSingleObject(Process_Low_Event,
@@ -197,8 +219,8 @@ _FX BOOLEAN Process_Low_Inject(
             ++retries;
         }
 
-        if (! done)           // if no response from SbieSvc
-            status = STATUS_TIMEOUT;
+        if (! done)
+            status = hive_busy ? STATUS_DEVICE_BUSY : STATUS_TIMEOUT;
     }
 
     //

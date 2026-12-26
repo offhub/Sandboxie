@@ -166,6 +166,16 @@ enum {
     API_MONITOR_PUT_EX,
     API_UPDATE_CONF,
     API_VERIFY,
+    API_HIVE_RECOVERY,
+    API_QUERY_BOX_HIVE,
+    API_QUERY_BOX_HIVE_FOR_PROCESS,
+    API_QUERY_BOX_HIVE_RETRY,
+    API_QUERY_UNTRACKED_HIVE,
+    API_CLAIM_UNTRACKED_HIVE,
+    API_RELEASE_UNTRACKED_HIVE,
+    API_QUERY_BOX_HIVE_PROGRESS,
+    API_QUERY_BOX_HIVE_MOUNT, // Diagnostic only: file_path supplies the mounted hive, receives the configured root.
+    API_QUERY_BOX_HIVE_MOUNT_FOR_PROCESS, // Service-only equivalent bound to caller_process.
 
     API_LAST
 };
@@ -260,6 +270,23 @@ API_ARGS_FIELD(ULONG *,file_path_len)
 API_ARGS_FIELD(ULONG *,key_path_len)
 API_ARGS_FIELD(ULONG *,ipc_path_len)
 API_ARGS_CLOSE(API_QUERY_BOX_PATH_ARGS)
+
+
+#define BOX_HIVE_TRACKED 0x01
+#define BOX_HIVE_ACTIVE  0x02
+#define BOX_HIVE_BUSY    0x04
+#define BOX_HIVE_STOPPED 0x08
+#define BOX_HIVE_OTHER   0x10
+
+API_ARGS_BEGIN(API_QUERY_BOX_HIVE_ARGS)
+API_ARGS_FIELD(WCHAR *,box_name)
+API_ARGS_FIELD(UNICODE_STRING64 *,file_path)
+API_ARGS_FIELD(UNICODE_STRING64 *,key_path)
+API_ARGS_FIELD(ULONG *,flags)
+API_ARGS_FIELD(HANDLE,caller_process) // Service caller-bound query or untracked claim
+API_ARGS_FIELD(ULONG64 *,retry_cookie) // API_QUERY_BOX_HIVE_RETRY only
+API_ARGS_FIELD(LONG *,retry_delay_ms) // Progress only: -1 if not scheduled, 0 if due
+API_ARGS_CLOSE(API_QUERY_BOX_HIVE_ARGS)
 
 
 API_ARGS_BEGIN(API_QUERY_PROCESS_PATH_ARGS)
@@ -377,6 +404,38 @@ API_ARGS_CLOSE(API_MONITOR_GET2_ARGS)
 API_ARGS_BEGIN(API_GET_UNMOUNT_HIVE_ARGS)
 API_ARGS_FIELD(WCHAR *,path)
 API_ARGS_CLOSE(API_GET_UNMOUNT_HIVE_ARGS)
+
+// Versioned service-only protocol; the legacy dequeue ABI is unchanged.
+#define HIVE_RECOVERY_VERSION 1
+#define HIVE_RECOVERY_INIT 0
+#define HIVE_RECOVERY_CLAIM 1
+#define HIVE_RECOVERY_COMPLETE 2
+#define HIVE_RECOVERY_QUERY 3
+#define HIVE_RECOVERY_RETRY 4
+#define HIVE_RECOVERY_PROBE_COLLISION 5
+#define HIVE_RECOVERY_RETRY_COLLISION 6
+#define HIVE_RECOVERY_STALE 2
+#define HIVE_RECOVERY_EXHAUSTED 3 // COMPLETE output only
+
+typedef struct _API_HIVE_RECOVERY_INFO {
+    ULONG version;
+    ULONG session_id;
+    ULONG64 cookie;
+    LONG result;
+    ULONG recovery;
+    WCHAR boxname[BOXNAME_COUNT];
+    WCHAR root[MAX_REG_ROOT_LEN];
+    WCHAR hive_path[2048];
+} API_HIVE_RECOVERY_INFO;
+typedef char API_HIVE_RECOVERY_INFO_LAYOUT[
+    sizeof(API_HIVE_RECOVERY_INFO) == 4712 ? 1 : -1];
+
+API_ARGS_BEGIN(API_HIVE_RECOVERY_ARGS)
+API_ARGS_FIELD(ULONG,operation)
+API_ARGS_FIELD(API_HIVE_RECOVERY_INFO *,info)
+API_ARGS_FIELD(ULONG,info_len)
+API_ARGS_FIELD(HANDLE,caller_process) // Collision operations only
+API_ARGS_CLOSE(API_HIVE_RECOVERY_ARGS)
 
 
 API_ARGS_BEGIN(API_GET_FILE_NAME_ARGS)
@@ -533,13 +592,7 @@ typedef struct _SVC_PROCESS_MSG {
 } SVC_PROCESS_MSG;
 
 
-typedef struct _SVC_REGHIVE_MSG {
-
-    ULONG process_id;
-    ULONG session_id;
-    WCHAR boxname[BOXNAME_COUNT];
-
-} SVC_REGHIVE_MSG;
+#include "../../common/hive_messages.h"
 
 
 //---------------------------------------------------------------------------

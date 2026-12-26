@@ -250,6 +250,9 @@
     <ClInclude Include="..\..\common\defines.h">
       <Filter>common</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\common\hive_messages.h">
+      <Filter>common</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <CustomBuild Include="aulldvrm.asm" />

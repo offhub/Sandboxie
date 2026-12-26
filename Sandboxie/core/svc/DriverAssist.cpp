@@ -47,7 +47,35 @@ typedef struct _MSG_DATA
 {
     void *ClassContext;
     UCHAR msg[MAX_PORTMSG_LENGTH];
+    bool HiveCallback;
 } MSG_DATA;
+
+
+struct DriverAssist::HiveRootLock
+{
+    CRITICAL_SECTION lock;
+    HiveRootLock() { InitializeCriticalSection(&lock); }
+    ~HiveRootLock() { DeleteCriticalSection(&lock); }
+
+    struct Guard {
+        std::shared_ptr<HiveRootLock> root;
+        Guard() {}
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+        ~Guard() { Reset(); }
+        void Acquire(const std::shared_ptr<HiveRootLock>& value) {
+            Reset();
+            root = value;
+            EnterCriticalSection(&root->lock);
+        }
+        void Reset() {
+            if (root) {
+                LeaveCriticalSection(&root->lock);
+                root.reset();
+            }
+        }
+    };
+};
 
 
 DriverAssist *DriverAssist::m_instance = NULL;
@@ -65,6 +93,16 @@ DriverAssist::DriverAssist()
     m_PortHandle = NULL;
     m_Threads = NULL;
     m_DriverReady = false;
+    m_HiveThread = NULL;
+    m_HiveReady = FALSE;
+    m_HiveStop = CreateEvent(NULL, TRUE, FALSE, NULL);
+    m_HiveWake = CreateEvent(NULL, FALSE, FALSE, NULL);
+    m_HiveCallbacksDrained = CreateEvent(NULL, TRUE, TRUE, NULL);
+    m_HiveCallbacks = 0;
+    InitializeCriticalSection(&m_HiveCallbacksLock);
+    InitializeCriticalSection(&m_HiveRegistrationLock);
+    InitializeCriticalSection(&m_HiveMessagesLock);
+    InitializeCriticalSection(&m_HiveRootLocksLock);
 
 	m_last_message_number = 0;
 
@@ -74,6 +112,18 @@ DriverAssist::DriverAssist()
 
 DriverAssist::~DriverAssist()
 {
+    if (m_HiveThread)
+        CloseHandle(m_HiveThread);
+    if (m_HiveStop)
+        CloseHandle(m_HiveStop);
+    if (m_HiveWake)
+        CloseHandle(m_HiveWake);
+    if (m_HiveCallbacksDrained)
+        CloseHandle(m_HiveCallbacksDrained);
+    DeleteCriticalSection(&m_HiveCallbacksLock);
+    DeleteCriticalSection(&m_HiveRegistrationLock);
+    DeleteCriticalSection(&m_HiveMessagesLock);
+    DeleteCriticalSection(&m_HiveRootLocksLock);
 	DeleteCriticalSection(&m_LogMessage_CritSec);
 	DeleteCriticalSection(&m_critSecHostInjectedSvcs);
 }
@@ -93,6 +143,9 @@ bool DriverAssist::Initialize()
     if (!m_instance) {
         return false;
     }
+    if (!m_instance->m_HiveStop || !m_instance->m_HiveWake ||
+            !m_instance->m_HiveCallbacksDrained)
+        return false;
 
     if (!m_instance->InjectLow_Init()) {
         return false;
@@ -100,6 +153,11 @@ bool DriverAssist::Initialize()
     if (!m_instance->InitializePortAndThreads()) {
         return false;
     }
+
+    m_instance->m_HiveThread = CreateThread(NULL, 0,
+        HiveWorkerStub, m_instance, 0, &tid);
+    if (!m_instance->m_HiveThread)
+        return false;
 
     hThread = CreateThread(NULL, 0,
         (LPTHREAD_START_ROUTINE)StartDriverAsync, m_instance, 0, &tid);
@@ -218,6 +276,9 @@ void DriverAssist::ShutdownPortAndThreads()
 
     HANDLE PortHandle = InterlockedExchangePointer(&m_PortHandle, NULL);
 
+    // Release cleanup guards and interrupt mounted workers' readiness waits.
+    SetEvent(m_HiveStop);
+
     if (PortHandle) {
 
         UCHAR space[MAX_PORTMSG_LENGTH];
@@ -226,19 +287,30 @@ void DriverAssist::ShutdownPortAndThreads()
             PORT_MESSAGE *msg = (PORT_MESSAGE *)space;
             memzero(msg, MAX_PORTMSG_LENGTH);
             msg->u1.s1.TotalLength = (USHORT)sizeof(PORT_MESSAGE);
-            NtRequestPort(PortHandle, msg);
+            if (NtRequestPort(PortHandle, msg) != 0)
+                break; // Timed receivers also observe shutdown without a wake.
         }
     }
 
     if (m_Threads) {
 
-        if (WAIT_TIMEOUT == WaitForMultipleObjects(
-                                NUMBER_OF_THREADS, m_Threads, TRUE, 5000)) {
+        // A receiver may be publishing a hive notification under the queue
+        // lock. Forced termination could strand both the lock and its worker.
+        WaitForMultipleObjects(NUMBER_OF_THREADS, m_Threads, TRUE, INFINITE);
+    }
 
-            for (i = 0; i < NUMBER_OF_THREADS; ++i)
-                TerminateThread(m_Threads[i], 0);
-            WaitForMultipleObjects(NUMBER_OF_THREADS, m_Threads, TRUE, 5000);
-        }
+    // Receivers can no longer admit callbacks. Drain before destroying state.
+    WaitForSingleObject(m_HiveCallbacksDrained, INFINITE);
+    // The final callback signals while holding this lock. Let it leave before
+    // destruction, since the event alone does not join that last lock access.
+    EnterCriticalSection(&m_HiveCallbacksLock);
+    LeaveCriticalSection(&m_HiveCallbacksLock);
+
+    // Hive callbacks no longer outlive MountManager state.
+    // Never terminate a worker while it owns a driver root reservation.
+    if (m_HiveThread) {
+        SetEvent(m_HiveStop);
+        WaitForSingleObject(m_HiveThread, INFINITE);
     }
 
     if (PortHandle)
@@ -295,7 +367,7 @@ void DriverAssist::MsgWorkerThread(void *MyMsg)
         CancelProcess(data_ptr);
 
     }
-    else if (msgid == SVC_MOUNTED_HIVE) {
+    else if (msgid == SVC_MOUNTED_HIVE && data_len >= sizeof(SVC_REGHIVE_MSG)) {
 
         HiveMounted(data_ptr);
 
@@ -336,11 +408,23 @@ DWORD DriverAssist::MsgWorkerThreadStub(void *MyMsg)
     }
 
     MSG_DATA* MsgData = (MSG_DATA*)MyMsg;
-    ((DriverAssist *)(MsgData->ClassContext))->MsgWorkerThread(&MsgData->msg[0]);
+    DriverAssist* context = (DriverAssist*)MsgData->ClassContext;
+    bool hiveCallback = MsgData->HiveCallback;
+    context->MsgWorkerThread(&MsgData->msg[0]);
     //Memory allocated in parent thread
     VirtualFree(MyMsg, 0, MEM_RELEASE);
+    if (hiveCallback)
+        context->FinishHiveCallback();
 
     return NO_ERROR;
+}
+
+void DriverAssist::FinishHiveCallback()
+{
+    EnterCriticalSection(&m_HiveCallbacksLock);
+    if (--m_HiveCallbacks == 0)
+        SetEvent(m_HiveCallbacksDrained);
+    LeaveCriticalSection(&m_HiveCallbacksLock);
 }
 
 void DriverAssist::Thread()
@@ -359,19 +443,56 @@ void DriverAssist::Thread()
             break;  // out of memory
         }
 
-        status = NtReplyWaitReceivePort(m_PortHandle, NULL, NULL, (PORT_MESSAGE *)MsgData->msg);
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -10000000LL; // One second if a shutdown wake is lost.
+        status = NtReplyWaitReceivePortEx(m_PortHandle, NULL, NULL,
+            (PORT_MESSAGE *)MsgData->msg, &timeout);
 
         if (!m_PortHandle) {    // service is shutting down
             VirtualFree(MsgData, 0, MEM_RELEASE);
             break;
         }
 
+        if (status == STATUS_TIMEOUT) {
+            VirtualFree(MsgData, 0, MEM_RELEASE);
+            continue;
+        }
+
+        PORT_MESSAGE* portMsg = (PORT_MESSAGE*)MsgData->msg;
+        MsgData->HiveCallback = false;
+        if (status == 0 && portMsg->u2.s2.Type == LPC_DATAGRAM &&
+                portMsg->u1.s1.DataLength >= sizeof(ULONG) + sizeof(SVC_REGHIVE_MSG)) {
+            ULONG* data = (ULONG*)(MsgData->msg + sizeof(PORT_MESSAGE));
+            if (*data == SVC_MOUNTED_HIVE) {
+                // Admission is independent of path capture and root waits.
+                EnterCriticalSection(&m_HiveCallbacksLock);
+                if (m_HiveCallbacks++ == 0)
+                    ResetEvent(m_HiveCallbacksDrained);
+                LeaveCriticalSection(&m_HiveCallbacksLock);
+                MsgData->HiveCallback = true;
+            }
+            if (*data == SVC_UNMOUNT_HIVE) {
+                SVC_REGHIVE_MSG message;
+                memcpy(&message, data + 1, sizeof(message));
+                EnterCriticalSection(&m_HiveMessagesLock);
+                m_HiveMessages.push_back(message);
+                LeaveCriticalSection(&m_HiveMessagesLock);
+                SetEvent(m_HiveWake);
+                VirtualFree(MsgData, 0, MEM_RELEASE);
+                continue;
+            }
+        }
+
         MsgData->ClassContext = this;
 		hThread = CreateThread(NULL, 0, MsgWorkerThreadStub, (void *)MsgData, 0, &threadId);
 		if (hThread)
 			CloseHandle(hThread);
-		else
+		else {
+            bool hiveCallback = MsgData->HiveCallback;
 			VirtualFree(MsgData, 0, MEM_RELEASE);
+            if (hiveCallback)
+                FinishHiveCallback();
+        }
     }
 }
 
@@ -667,6 +788,205 @@ BOOL VolHas8dot3Support(WCHAR* path)
 //---------------------------------------------------------------------------
 
 
+bool DriverAssist::HiveRootLess::operator()(
+    const std::wstring& left, const std::wstring& right) const
+{
+    return _wcsicmp(left.c_str(), right.c_str()) < 0;
+}
+
+
+std::shared_ptr<DriverAssist::HiveRootLock> DriverAssist::GetHiveRootLock(const WCHAR* root)
+{
+    EnterCriticalSection(&m_HiveRootLocksLock);
+    auto& value = m_HiveRootLocks[root];
+    if (!value)
+        value = std::make_shared<HiveRootLock>();
+    auto result = value;
+    LeaveCriticalSection(&m_HiveRootLocksLock);
+    return result;
+}
+
+
+LONG DriverAssist::CheckHiveBackingPath(const WCHAR* root, const WCHAR* expected)
+{
+    HKEY hiveList;
+    LONG error = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\hivelist", 0, KEY_QUERY_VALUE, &hiveList);
+    if (error != ERROR_SUCCESS)
+        return STATUS_UNSUCCESSFUL;
+    WCHAR backingPath[2048] = {};
+    DWORD type = 0, bytes = sizeof(backingPath) - sizeof(WCHAR);
+    error = RegQueryValueExW(hiveList, root, NULL, &type, (BYTE*)backingPath, &bytes);
+    RegCloseKey(hiveList);
+    if (error != ERROR_SUCCESS)
+        return STATUS_UNSUCCESSFUL;
+    if (type != REG_SZ || bytes % sizeof(WCHAR) || bytes < sizeof(WCHAR))
+        return STATUS_OBJECT_NAME_COLLISION;
+    backingPath[bytes / sizeof(WCHAR)] = L'\0';
+    // Allow zero padding, but reject data after an embedded terminator.
+    for (size_t i = wcslen(backingPath); i < bytes / sizeof(WCHAR); ++i) {
+        if (backingPath[i] != L'\0')
+            return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (_wcsicmp(backingPath, expected) != 0)
+        return STATUS_OBJECT_NAME_COLLISION;
+    return 0;
+}
+
+
+// PipeServer can terminate its workers during teardown. Close admission and
+// drain the single synchronous request before it can destroy the caller stack.
+static volatile LONG UntrackedUnloadStopping = 0;
+static volatile LONG UntrackedUnloadActive = 0;
+
+struct UntrackedUnloadRequest {
+    HANDLE caller;
+    const WCHAR* box;
+    const WCHAR* root;
+    const WCHAR* fileRoot;
+};
+
+void DriverAssist::DrainUntrackedHiveUnload()
+{
+    InterlockedExchange(&UntrackedUnloadStopping, 1);
+    while (InterlockedCompareExchange(&UntrackedUnloadActive, 0, 0))
+        Sleep(10);
+}
+
+ULONG DriverAssist::UnloadUntrackedHive(HANDLE caller, const WCHAR* box, const WCHAR* root, const WCHAR* fileRoot)
+{
+    if (InterlockedCompareExchange(&UntrackedUnloadActive, 1, 0))
+        return ERROR_BUSY;
+    DWORD result = ERROR_NOT_READY;
+    if (!InterlockedCompareExchange(&UntrackedUnloadStopping, 0, 0)) {
+        UntrackedUnloadRequest request = { caller, box, root, fileRoot };
+        // A separate thread also bounds the driver's ownership lifetime
+        // if the release call fails. Never reuse a pipe thread as owner.
+        HANDLE worker = CreateThread(NULL, 0, UnloadUntrackedHiveWorker, &request, 0, NULL);
+        if (worker) {
+            if (WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0)
+                GetExitCodeThread(worker, &result);
+            CloseHandle(worker);
+        }
+    }
+    InterlockedExchange(&UntrackedUnloadActive, 0);
+    return result;
+}
+
+DWORD WINAPI DriverAssist::UnloadUntrackedHiveWorker(void* param)
+{
+    const UntrackedUnloadRequest& request = *(const UntrackedUnloadRequest*)param;
+    HANDLE caller = request.caller;
+    const WCHAR* box = request.box;
+    const WCHAR* root = request.root;
+    const WCHAR* fileRoot = request.fileRoot;
+    DriverAssist* self = m_instance;
+    if (!self || !self->m_DriverReady || !InterlockedCompareExchange(&self->m_HiveReady, 0, 0) ||
+            WaitForSingleObject(self->m_HiveStop, 0) != WAIT_TIMEOUT)
+        return ERROR_NOT_READY;
+
+    HiveRootLock::Guard guard;
+    auto lock = self->GetHiveRootLock(root);
+    if (!TryEnterCriticalSection(&lock->lock))
+        return ERROR_BUSY;
+    guard.root = lock;
+
+    WCHAR fileRootNow[2048] = {};
+    WCHAR rootNow[MAX_REG_ROOT_LEN] = {};
+    UNICODE_STRING64 file = { 0, sizeof(fileRootNow), (ULONG64)(ULONG_PTR)fileRootNow };
+    UNICODE_STRING64 key = { 0, sizeof(rootNow), (ULONG64)(ULONG_PTR)rootNow };
+    ULONG flags = 0;
+    if (SbieApi_Call(API_CLAIM_UNTRACKED_HIVE, 5, (ULONG_PTR)box, (ULONG_PTR)&file,
+            (ULONG_PTR)&key, (ULONG_PTR)&flags, (ULONG_PTR)caller) != 0)
+        return ERROR_BUSY;
+
+    struct ReleaseClaim {
+        ~ReleaseClaim() { SbieApi_Call(API_RELEASE_UNTRACKED_HIVE, 0); }
+    } release;
+    if (flags || !key.Length || !file.Length || _wcsicmp(root, rootNow) ||
+            _wcsicmp(fileRoot, fileRootNow) || wcslen(fileRootNow) + _countof(L"\\RegHive") > _countof(fileRootNow))
+        return ERROR_INVALID_DATA;
+
+    // Never apply, discard or manufacture mount registrations for an
+    // untracked hive. A pending publication makes the operation ambiguous.
+    bool pending = false;
+    EnterCriticalSection(&self->m_HiveRegistrationLock);
+    for (const auto& entry : self->m_HiveRegistrations) {
+        if (!_wcsicmp(entry.regRoot.c_str(), rootNow)) {
+            pending = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&self->m_HiveRegistrationLock);
+    if (pending || WaitForSingleObject(caller, 0) != WAIT_TIMEOUT ||
+            WaitForSingleObject(self->m_HiveStop, 0) != WAIT_TIMEOUT)
+        return ERROR_BUSY;
+
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    RtlInitUnicodeString(&name, rootNow);
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (wcscat_s(fileRootNow, L"\\RegHive") || CheckHiveBackingPath(rootNow, fileRootNow) != 0)
+        return ERROR_INVALID_DATA;
+    // One ordinary attempt only. Do not force-close handles or reuse the
+    // tracked recovery worker's container finalization.
+    return NtUnloadKey(&attributes) == 0 ? ERROR_SUCCESS : ERROR_BUSY;
+}
+
+bool DriverAssist::ApplyHiveRegistrations(const WCHAR* root, bool allowRetry)
+{
+    // Caller owns the root guard. Taking this gate after CLAIM (or before
+    // legacy cleanup) also waits for capture to finish publishing.
+    std::vector<HiveRegistration> registrations;
+    EnterCriticalSection(&m_HiveRegistrationLock);
+    for (auto it = m_HiveRegistrations.begin(); it != m_HiveRegistrations.end();) {
+        if (_wcsicmp(it->regRoot.c_str(), root) == 0) {
+            registrations.push_back(std::move(*it));
+            it = m_HiveRegistrations.erase(it);
+        }
+        else
+            ++it;
+    }
+    LeaveCriticalSection(&m_HiveRegistrationLock);
+
+    // Only the root guard holder may requeue an inconclusive validation.
+    // A delayed producer holds no copy to restore after cleanup.
+    bool complete = true;
+    for (HiveRegistration& registration : registrations) {
+        UNICODE_STRING rootName;
+        OBJECT_ATTRIBUTES attributes;
+        HANDLE key;
+        RtlInitUnicodeString(&rootName, registration.regRoot.c_str());
+        InitializeObjectAttributes(&attributes, &rootName,
+            OBJ_CASE_INSENSITIVE, NULL, NULL);
+        LONG rc = NtOpenKey(&key, KEY_READ, &attributes);
+        if (rc == 0) {
+            std::wstring hivePath = registration.fileRoot + L"\\RegHive";
+            rc = CheckHiveBackingPath(registration.regRoot.c_str(), hivePath.c_str());
+            if (rc == 0) {
+                MountManager::GetInstance()->LockBoxRoot(
+                    registration.regRoot.c_str(), registration.session_id);
+            }
+            NtClose(key);
+        }
+        if (rc == 0 || rc == STATUS_OBJECT_NAME_NOT_FOUND ||
+                rc == STATUS_OBJECT_PATH_NOT_FOUND || rc == STATUS_OBJECT_NAME_COLLISION)
+            continue;
+
+        if (!registration.retry)
+            SbieApi_LogEx(registration.session_id, 2208, L"[%08X] %S", rc, root);
+        if (allowRetry) {
+            registration.retry = true;
+            EnterCriticalSection(&m_HiveRegistrationLock);
+            m_HiveRegistrations.push_back(std::move(registration));
+            LeaveCriticalSection(&m_HiveRegistrationLock);
+            complete = false;
+        }
+    }
+    return complete;
+}
+
+
 void DriverAssist::HiveMounted(void *_msg)
 {
     SVC_REGHIVE_MSG *msg = (SVC_REGHIVE_MSG *)_msg;
@@ -677,6 +997,12 @@ void DriverAssist::HiveMounted(void *_msg)
 
     ULONG file_len = 0;
     ULONG reg_len = 0;
+    HiveRootLock::Guard rootGuard;
+    HiveRegistration registration;
+    // Keep successful PID capture and owned publication indivisible to the
+    // cleanup barrier. No root waits or registry I/O under this gate.
+    EnterCriticalSection(&m_HiveRegistrationLock);
+    bool publicationLocked = true;
     if (!NT_SUCCESS(SbieApi_QueryProcessPath((HANDLE)msg->process_id, NULL, NULL, NULL, &file_len, &reg_len, NULL))) {
         errlvl = 0x12;
         goto finish;
@@ -692,11 +1018,23 @@ void DriverAssist::HiveMounted(void *_msg)
         goto finish;
     }
 
-    //
-    // lock box root if present
-    //
+    registration.fileRoot = file_root_path;
+    registration.regRoot = reg_root_path;
+    registration.session_id = msg->session_id;
+    m_HiveRegistrations.push_back(std::move(registration));
+    LeaveCriticalSection(&m_HiveRegistrationLock);
+    publicationLocked = false;
 
-    MountManager::GetInstance()->LockBoxRoot(reg_root_path, msg->session_id);
+    // Capture above is PID-dependent; waits below use only the captured paths.
+    while (!InterlockedCompareExchange(&m_HiveReady, 0, 0)) {
+        if (WaitForSingleObject(m_HiveStop, 100) != WAIT_TIMEOUT)
+            goto finish;
+    }
+    rootGuard.Acquire(GetHiveRootLock(reg_root_path));
+    if (WaitForSingleObject(m_HiveStop, 0) == WAIT_OBJECT_0)
+        goto finish;
+    ApplyHiveRegistrations(reg_root_path);
+    rootGuard.Reset();
 
     //
     // check if the box is located on a volume without 8.3 naming
@@ -719,6 +1057,8 @@ void DriverAssist::HiveMounted(void *_msg)
     //
 
 finish:
+    if (publicationLocked)
+        LeaveCriticalSection(&m_HiveRegistrationLock);
     if (file_root_path) 
         HeapFree(GetProcessHeap(), 0, file_root_path);
     if (reg_root_path) 
@@ -729,6 +1069,334 @@ finish:
 //---------------------------------------------------------------------------
 // UnmountHive
 //---------------------------------------------------------------------------
+
+
+DWORD DriverAssist::HiveWorkerStub(void *parm)
+{
+    ((DriverAssist*)parm)->HiveWorker();
+    return 0;
+}
+
+
+void DriverAssist::SetHiveRecoveryReady()
+{
+    if (m_instance) {
+        InterlockedExchange(&m_instance->m_HiveReady, TRUE);
+        SetEvent(m_instance->m_HiveWake);
+    }
+}
+
+
+// NtQueryOpenSubKeysEx returns native-width PID/key pairs for this hive.
+// Only consume the PIDs; key name pointers are not needed for diagnostics.
+ULONG DriverAssist::QueryHiveOwners(const WCHAR* root, const WCHAR* hivePath, ULONG* pids, ULONG limit)
+{
+    struct KeyPid {
+        HANDLE processId;
+        UNICODE_STRING keyName;
+    };
+    struct OpenKeys {
+        ULONG count;
+        KeyPid entries[1];
+    };
+    typedef NTSTATUS (NTAPI *QueryOpenKeys)(POBJECT_ATTRIBUTES, ULONG, PVOID, PULONG);
+    QueryOpenKeys query = (QueryOpenKeys)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "NtQueryOpenSubKeysEx");
+    if (!query || CheckHiveBackingPath(root, hivePath) != 0)
+        return 0;
+
+    // One bounded snapshot. Do not retry the query or open the hive ourselves.
+    const ULONG capacity = 1024 * 1024;
+    OpenKeys* keys = (OpenKeys*)VirtualAlloc(NULL, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!keys)
+        return 0;
+
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    RtlInitUnicodeString(&name, root);
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    ULONG count = 0;
+    ULONG bytes = 0;
+    if (query(&attributes, capacity, keys, &bytes) == 0 &&
+            bytes <= capacity && bytes >= offsetof(OpenKeys, entries) &&
+            keys->count <= (bytes - offsetof(OpenKeys, entries)) / sizeof(KeyPid)) {
+        for (ULONG i = 0; i < keys->count && count < limit; ++i) {
+            ULONG_PTR id = (ULONG_PTR)keys->entries[i].processId;
+            if (!id || id > MAXDWORD)
+                continue;
+            DWORD pid = (DWORD)id;
+            ULONG j = 0;
+            while (j < count && pids[j] != pid)
+                ++j;
+            if (j == count)
+                pids[count++] = pid;
+        }
+    }
+    VirtualFree(keys, 0, MEM_RELEASE);
+    return count && CheckHiveBackingPath(root, hivePath) == 0 ? count : 0;
+}
+
+
+static void AppendHiveOwners(const API_HIVE_RECOVERY_INFO& info, std::wstring& text)
+{
+    FILETIME snapshot;
+    GetSystemTimeAsFileTime(&snapshot);
+    ULONG pids[32];
+    ULONG count = DriverAssist::QueryHiveOwners(info.root, info.hive_path, pids, _countof(pids));
+    ULONG i;
+    for (i = 0; i < count; ++i) {
+        DWORD pid = pids[i];
+        WCHAR image[MAX_PATH] = {};
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (process) {
+            FILETIME created, exited, kernel, user;
+            // A process created after the snapshot may have reused the PID.
+            if (GetProcessTimes(process, &created, &exited, &kernel, &user) &&
+                    CompareFileTime(&created, &snapshot) <= 0) {
+                DWORD len = GetProcessImageFileNameW(process, image, _countof(image));
+                if (!len || len >= _countof(image))
+                    image[0] = 0;
+            }
+            CloseHandle(process);
+        }
+        const WCHAR* base = wcsrchr(image, L'\\');
+        base = base ? base + 1 : image;
+        WCHAR token[MAX_PATH + 40];
+        if (*base)
+            swprintf_s(token, L"%s (PID %lu)", base, pid);
+        else
+            swprintf_s(token, L"PID %lu", pid);
+        const WCHAR* prefix = i ? L", " : L" [Open handles: ";
+        const size_t required = text.size() + wcslen(prefix) + 1; // Closing bracket
+        if (required + wcslen(token) > API_LOG_MESSAGE_MAX_LEN / sizeof(WCHAR)) {
+            swprintf_s(token, L"PID %lu", pid);
+            if (required + wcslen(token) > API_LOG_MESSAGE_MAX_LEN / sizeof(WCHAR))
+                break;
+        }
+        text += prefix;
+        text += token;
+    }
+    if (i)
+        text += L"]";
+}
+
+
+static void LogHiveUnloadFailure(const API_HIVE_RECOVERY_INFO& info)
+{
+    WCHAR status[16];
+    swprintf_s(status, L"[%08X] ", (ULONG)info.result);
+    std::wstring text(status);
+    text += info.root;
+    if (info.recovery == HIVE_RECOVERY_EXHAUSTED)
+        AppendHiveOwners(info, text);
+    SbieApi_LogMsgEx(info.session_id, 2208, text.c_str(), (USHORT)(text.size() * sizeof(WCHAR)));
+}
+
+
+void DriverAssist::HiveWorker()
+{
+    HANDLE events[] = { m_HiveStop, m_HiveWake };
+    int recoverySupported = -1;
+    struct PendingCompletion {
+        HiveRootLock::Guard guard;
+        __declspec(align(8)) API_HIVE_RECOVERY_INFO claim;
+        DWORD lastAttempt;
+        bool logUnloadFailure;
+    };
+    // Guards are thread-affine. Destroy them here, including on worker exit.
+    std::map<std::wstring, std::unique_ptr<PendingCompletion>, HiveRootLess> pending;
+    __declspec(align(8)) API_HIVE_RECOVERY_INFO info = {};
+    info.version = HIVE_RECOVERY_VERSION;
+    while (WaitForMultipleObjects(2, events, FALSE, 1000) != WAIT_OBJECT_0) {
+        for (auto it = pending.begin(); it != pending.end();) {
+            PendingCompletion& entry = *it->second;
+            if (GetTickCount() - entry.lastAttempt < 1000UL) {
+                ++it;
+                continue;
+            }
+            // Replay only the acknowledgement, never unload or finalization.
+            LONG rc = SbieApi_Call(API_HIVE_RECOVERY, 3,
+                (ULONG_PTR)HIVE_RECOVERY_COMPLETE, &entry.claim, (ULONG_PTR)sizeof(entry.claim));
+            if (rc == 0) {
+                entry.guard.Reset();
+                if (entry.logUnloadFailure)
+                    LogHiveUnloadFailure(entry.claim);
+                it = pending.erase(it);
+            }
+            else {
+                entry.lastAttempt = GetTickCount();
+                ++it;
+            }
+        }
+
+        // Readiness can be revoked after startup. It gates new work, never
+        // completion of an already-owned root reservation.
+        if (!m_DriverReady || !InterlockedCompareExchange(&m_HiveReady, 0, 0))
+            continue;
+
+        if (recoverySupported < 0) {
+            LONG rc = SbieApi_Call(API_HIVE_RECOVERY, 3,
+                (ULONG_PTR)HIVE_RECOVERY_INIT, &info, (ULONG_PTR)sizeof(info));
+            if (rc == STATUS_INVALID_DEVICE_REQUEST || rc == STATUS_NOT_IMPLEMENTED ||
+                    rc == STATUS_REVISION_MISMATCH) {
+                // No wire-layout or DLL-export change is required by old drivers.
+                recoverySupported = 0;
+            }
+            else if (rc != 0) {
+                SbieApi_LogEx(0, 2208, L"[%08X]", rc);
+                continue;
+            }
+            else
+                recoverySupported = 1;
+        }
+
+        // Snapshot only root names. Cleanup can consume a registration before
+        // this pass obtains its guard, even if the same path is mounted again.
+        std::map<std::wstring, bool, HiveRootLess> retries;
+        EnterCriticalSection(&m_HiveRegistrationLock);
+        for (const HiveRegistration& registration : m_HiveRegistrations) {
+            if (registration.retry)
+                retries[registration.regRoot] = true;
+        }
+        LeaveCriticalSection(&m_HiveRegistrationLock);
+        for (const auto& retry : retries) {
+            if (pending.count(retry.first))
+                continue; // The worker could recursively enter its own guard.
+            HiveRootLock::Guard guard;
+            guard.Acquire(GetHiveRootLock(retry.first.c_str()));
+            ApplyHiveRegistrations(retry.first.c_str());
+        }
+
+        std::vector<SVC_REGHIVE_MSG> messages;
+        EnterCriticalSection(&m_HiveMessagesLock);
+        messages.swap(m_HiveMessages);
+        LeaveCriticalSection(&m_HiveMessagesLock);
+        for (const SVC_REGHIVE_MSG& message : messages) {
+            if (WaitForSingleObject(m_HiveStop, 0) == WAIT_OBJECT_0)
+                return;
+            if (recoverySupported == 0)
+                UnmountHive((void*)&message);
+        }
+        if (!recoverySupported)
+            continue;
+
+        // Pending state lives in the driver; missed datagrams do not lose work.
+        ULONG64 cursor = 0;
+        while (WaitForSingleObject(m_HiveStop, 0) != WAIT_OBJECT_0) {
+            info.cookie = cursor;
+            LONG rc = SbieApi_Call(API_HIVE_RECOVERY, 3,
+                (ULONG_PTR)HIVE_RECOVERY_QUERY, &info, (ULONG_PTR)sizeof(info));
+            if (rc == STATUS_OBJECT_NAME_NOT_FOUND)
+                break;
+            if (rc != 0) {
+                SbieApi_LogEx(0, 2208, L"[%08X]", rc);
+                break;
+            }
+            cursor = info.cookie;
+            ULONG count = 0;
+            rc = SbieApi_EnumProcessEx(info.boxname, FALSE, info.session_id, NULL, &count);
+            if (rc != 0 || count != 0)
+                continue;
+
+            // Query is non-reserving: an existing child must be detected before
+            // we publish busy state that would reject its first hive reference.
+            if (pending.count(info.root))
+                continue;
+            std::unique_ptr<PendingCompletion> entry(new PendingCompletion);
+            entry->guard.Acquire(GetHiveRootLock(info.root));
+            rc = SbieApi_Call(API_HIVE_RECOVERY, 3,
+                (ULONG_PTR)HIVE_RECOVERY_CLAIM, &info, (ULONG_PTR)sizeof(info));
+            if (rc == STATUS_OBJECT_NAME_NOT_FOUND)
+                continue; // The mount generation or eligibility changed.
+            if (rc != 0) {
+                SbieApi_LogEx(0, 2208, L"[%08X]", rc);
+                break;
+            }
+            // A captured producer may be paused before its root wait. Apply its
+            // owned paths here rather than waiting for that producer to run.
+            entry->logUnloadFailure = false;
+            if (ApplyHiveRegistrations(info.root))
+                entry->logUnloadFailure = RecoverHive(info);
+            else
+                info.result = STATUS_PENDING;
+            rc = SbieApi_Call(API_HIVE_RECOVERY, 3,
+                (ULONG_PTR)HIVE_RECOVERY_COMPLETE, &info, (ULONG_PTR)sizeof(info));
+            if (rc != 0) {
+                SbieApi_LogEx(info.session_id, 2208, L"[%08X] %S", rc, info.root);
+                entry->claim = info;
+                entry->lastAttempt = GetTickCount();
+                pending[info.root] = std::move(entry);
+            }
+            else if (entry->logUnloadFailure) {
+                entry->guard.Reset();
+                LogHiveUnloadFailure(info);
+            }
+        }
+    }
+}
+
+
+// Return true only for an unload error whose log needs the driver's
+// completion result. An open or backing-path failure is not an unload.
+bool DriverAssist::RecoverHive(API_HIVE_RECOVERY_INFO& info)
+{
+    ULONG processCount = 0;
+    LONG query = SbieApi_EnumProcessEx(info.boxname, FALSE, info.session_id,
+        NULL, &processCount);
+    if (query != 0 || processCount != 0) {
+        // Start.exe can exit before its child has acquired a hive reference.
+        // Defer without spending an unload-failure retry.
+        info.result = STATUS_PENDING;
+        return false;
+    }
+
+    bool unloadAttempted = false;
+    UNICODE_STRING root;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key;
+    RtlInitUnicodeString(&root, info.root);
+    InitializeObjectAttributes(&attributes, &root, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    LONG rc = NtOpenKey(&key, KEY_READ, &attributes);
+
+    if (rc == STATUS_OBJECT_NAME_NOT_FOUND || rc == STATUS_OBJECT_PATH_NOT_FOUND)
+        rc = 0;
+    else if (rc == 0) {
+        NtClose(key);
+        // The driver supplies a previously mounted backing path, not a name
+        // prefix or the new path from the launch that reported the collision.
+        rc = CheckHiveBackingPath(info.root, info.hive_path);
+
+        if (rc == 0) {
+            unloadAttempted = true;
+            for (ULONG attempt = 0; attempt < 25; ++attempt) {
+                rc = NtUnloadKey(&attributes);
+                if (rc == 0)
+                    break;
+                LONG probe = NtOpenKey(&key, KEY_READ, &attributes);
+                if (probe == STATUS_OBJECT_NAME_NOT_FOUND ||
+                        probe == STATUS_OBJECT_PATH_NOT_FOUND) {
+                    rc = 0;
+                    break;
+                }
+                if (probe == 0)
+                    NtClose(key);
+                if (WaitForSingleObject(m_HiveStop, 100) == WAIT_OBJECT_0)
+                    break;
+            }
+        }
+    }
+
+    if (rc == 0) {
+        MountManager::GetInstance()->ReleaseBoxRoot(info.root, false, info.session_id);
+    }
+    else {
+        if (!unloadAttempted || rc != STATUS_CANNOT_DELETE)
+            SbieApi_LogEx(info.session_id, 2208, L"[%08X] %S", rc, info.root);
+    }
+    // Keep the root reserved until container bookkeeping is finished.
+    info.result = rc;
+    return unloadAttempted && rc == STATUS_CANNOT_DELETE;
+}
 
 
 void DriverAssist::UnmountHive(void *_msg)
@@ -812,6 +1480,11 @@ void DriverAssist::UnmountHive(void *_msg)
         if (! root_path[0])
             break;
 
+        HiveRootLock::Guard rootGuard;
+        rootGuard.Acquire(GetHiveRootLock(root_path));
+        // Legacy dequeue is destructive. Never leave retries past this close.
+        ApplyHiveRegistrations(root_path, false);
+
         RtlInitUnicodeString(&root_uni, root_path);
         InitializeObjectAttributes(&root_objattrs,
             &root_uni, OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -824,11 +1497,13 @@ void DriverAssist::UnmountHive(void *_msg)
 
             Sleep(100);
 
-            rc = NtOpenKey(&root_key, KEY_READ, &root_objattrs);
-            if (rc == STATUS_OBJECT_NAME_NOT_FOUND ||
-                rc == STATUS_OBJECT_PATH_NOT_FOUND)
+            NTSTATUS probe = NtOpenKey(&root_key, KEY_READ, &root_objattrs);
+            if (probe == STATUS_OBJECT_NAME_NOT_FOUND ||
+                probe == STATUS_OBJECT_PATH_NOT_FOUND) {
+                rc = 0;
                 break;
-            if (rc == 0)
+            }
+            if (probe == 0)
                 NtClose(root_key);
         }
 

@@ -138,6 +138,10 @@
 #define MSGID_IMBOX_ENUM                        0x1D04
 #define MSGID_IMBOX_QUERY                       0x1D05
 #define MSGID_IMBOX_UPDATE                      0x1D06
+#define MSGID_IMBOX_HIVE_OWNERS                 0x1D07
+#define MSGID_IMBOX_RETRY_HIVE                  0x1D08
+#define MSGID_IMBOX_UNLOAD_UNTRACKED_HIVE      0x1D09
+#define MSGID_IMBOX_COLLISION_HIVE             0x1D0A
 
 #define MSGID_QUEUE                             0x1E00
 #define MSGID_QUEUE_CREATE                      0x1E01

@@ -1877,6 +1877,14 @@ NtReplyWaitReceivePort(
     OUT PPORT_MESSAGE ReceiveMessage);
 
 __declspec(dllimport) NTSTATUS __stdcall
+NtReplyWaitReceivePortEx(
+    IN  HANDLE PortHandle,
+    OUT PVOID *PortContext OPTIONAL,
+    IN  PPORT_MESSAGE ReplyMessage OPTIONAL,
+    OUT PPORT_MESSAGE ReceiveMessage,
+    IN  PLARGE_INTEGER Timeout OPTIONAL);
+
+__declspec(dllimport) NTSTATUS __stdcall
 NtImpersonateClientOfPort(
     IN  HANDLE PortHandle,
     IN  PPORT_MESSAGE PortMessage);

@@ -190,6 +190,8 @@ void WINAPI ServiceMain(DWORD argc, WCHAR *argv[])
 
     if (status == 0) {
         status = InitializePipe();
+        if (status == 0)
+            DriverAssist::SetHiveRecoveryReady();
 
 		SbieDll_DisableCHPE();
     }
@@ -266,6 +268,7 @@ DWORD WINAPI ServiceHandlerEx(
     if (dwControl == SERVICE_CONTROL_STOP ||
         dwControl == SERVICE_CONTROL_SHUTDOWN)
     {
+        DriverAssist::DrainUntrackedHiveUnload();
         PipeServer *pipeServer = PipeServer::GetPipeServer();
         delete pipeServer;
 

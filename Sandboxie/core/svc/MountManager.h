@@ -79,6 +79,7 @@ protected:
     MSG_HEADER *UnmountHandler(MSG_HEADER *msg);
     MSG_HEADER *EnumHandler(MSG_HEADER *msg);
     MSG_HEADER *QueryHandler(MSG_HEADER *msg);
+    MSG_HEADER *HandleHiveRequest(const struct IMBOX_HIVE_OWNERS_REQ* req, HANDLE idProcess);
     MSG_HEADER *UpdateHandler(MSG_HEADER *msg);
 
     //static DWORD CleanUp(LPVOID lpThreadParameter);
