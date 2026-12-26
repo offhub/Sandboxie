@@ -457,19 +457,14 @@ static void GAI_ClearMixedExStatus(LPOVERLAPPED overlapped)
     }
 }
 
-// Re-entrancy check helper: uses THREAD_DATA instead of __declspec(thread)
-// to avoid TLS linker issues in this DLL project
-static BOOLEAN WSA_GetInGetAddrInfoEx(void)
-{
-    THREAD_DATA *data = Dll_GetTlsData(NULL);
-    return data ? data->dns_in_getaddrinfoex : FALSE;
-}
+// Share the existing TLS byte, preserving both flags across nested calls.
+#define WSA_IN_SYSTEM_EX   0x01
+#define WSA_IN_SYSTEM_ANSI 0x02
 
-static void WSA_SetInGetAddrInfoEx(BOOLEAN value)
+static BOOLEAN WSA_GetResolverFlags(void)
 {
-    THREAD_DATA *data = Dll_GetTlsData(NULL);
-    if (data)
-        data->dns_in_getaddrinfoex = value;
+    THREAD_DATA* data = Dll_GetTlsData(NULL);
+    return data ? data->dns_in_getaddrinfoex : 0;
 }
 
 static INT WSA_CallSysGetAddrInfoExW_WithReentrancyFlag(
@@ -484,11 +479,15 @@ static INT WSA_CallSysGetAddrInfoExW_WithReentrancyFlag(
     LPLOOKUPSERVICE_COMPLETION_ROUTINE lpCompletionRoutine,
     LPHANDLE        lpHandle)
 {
-    WSA_SetInGetAddrInfoEx(TRUE);
+    THREAD_DATA* data = Dll_GetTlsData(NULL);
+    BOOLEAN previous = data ? data->dns_in_getaddrinfoex : 0;
+    if (data)
+        data->dns_in_getaddrinfoex |= WSA_IN_SYSTEM_EX;
     INT result = __sys_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId,
                                       hints, ppResult, timeout, lpOverlapped,
                                       lpCompletionRoutine, lpHandle);
-    WSA_SetInGetAddrInfoEx(FALSE);
+    if (data)
+        data->dns_in_getaddrinfoex = previous;
     return result;
 }
 
@@ -667,12 +666,12 @@ static BOOLEAN WSA_EnsureLookupMapInitialized(void)
     return (InterlockedCompareExchange(&WSA_LookupMap_InitState, 0, 0) == 2) && WSA_LookupMap_Initialized;
 }
 
-// Re-entrancy detection counter for system's getaddrinfo (ANSI)
-// When system calls getaddrinfo (ANSI), it internally calls GetAddrInfoW
-// We need to passthrough in this case to avoid returning our private heap allocations
-// that the system will try to free during ANSI conversion
-// Using volatile to ensure thread-safe increments are visible
-static volatile LONG WSA_SystemGetAddrInfoDepth = 0;
+// Tracing and response-only rebind checks leave input validation to Windows,
+// including scoped IPv6 literals and Unicode hostnames.
+static BOOLEAN DNS_HasResolverRules(void)
+{
+    return DNS_FilterList.count != 0 || EncryptedDns_IsEnabled();
+}
 
 // Private heap for DNS filter allocations
 // Using a private heap allows us to distinguish OUR allocations from system allocations
@@ -2496,7 +2495,8 @@ _FX int WSA_WSALookupServiceBeginW(
     
     // Re-entrancy check: if we're inside GetAddrInfoExW, passthrough to avoid double-interception
     // GetAddrInfoExW internally may call WSALookupService on some Windows versions
-    if (WSA_GetInGetAddrInfoEx()) {
+    BOOLEAN resolverFlags = WSA_GetResolverFlags();
+    if (resolverFlags & WSA_IN_SYSTEM_EX) {
         if (DNS_DebugFlag && lpqsRestrictions && lpqsRestrictions->lpszServiceInstanceName) {
             WCHAR msg[512];
             Sbie_snwprintf(msg, ARRAYSIZE(msg),
@@ -2511,7 +2511,7 @@ _FX int WSA_WSALookupServiceBeginW(
     // The system's getaddrinfo calls GetAddrInfoW which may call WSALookupService
     // If we intercept here and call DoH, we'll block waiting for WinHTTP which
     // may deadlock if the DNS resolution thread pool is exhausted
-    if (WSA_SystemGetAddrInfoDepth > 0) {
+    if (resolverFlags & WSA_IN_SYSTEM_ANSI) {
         if (DNS_DebugFlag && lpqsRestrictions && lpqsRestrictions->lpszServiceInstanceName) {
             WCHAR msg[512];
             Sbie_snwprintf(msg, ARRAYSIZE(msg),
@@ -3370,7 +3370,7 @@ static DNS_STATUS DNSAPI_DnsQuery_NarrowCommon(
     BOOLEAN exclude_enc_passthrough = FALSE;
 
     // Filtering stage
-    if (DNS_FilterEnabled && pszName && sysQuery) {
+    if (DNS_HasResolverRules() && pszName && sysQuery) {
         int nameLen = MultiByteToWideChar(codePage, 0, pszName, -1, NULL, 0);
         if (nameLen > 0 && nameLen < 512) {
             // Use Dll_Alloc (not Dll_AllocTemp) to match existing behavior
@@ -3884,7 +3884,7 @@ _FX DNS_STATUS WINAPI DNSAPI_DnsQuery_W(
     DNS_PASSTHROUGH_REASON passthroughReason = DNS_PASSTHROUGH_NONE;
     BOOLEAN exclude_enc_passthrough = FALSE;
     
-    if (DNS_FilterEnabled && pszName) {
+    if (DNS_HasResolverRules() && pszName) {
         if (!DNS_IsValidQueryName(pszName)) {
             if (ppQueryResults)
                 *ppQueryResults = NULL;
@@ -4872,7 +4872,7 @@ _FX DNS_STATUS DNSAPI_DnsQueryEx(
         originalInterfaceIndex = (requestVersion >= DNS_QUERY_REQUEST_VERSION1) ? pWorkRequest->InterfaceIndex : 0;
     }
 
-    if (DNS_FilterEnabled && queryNameLen > 0 && !DNS_IsValidQueryName(queryName)) {
+    if (DNS_HasResolverRules() && queryNameLen > 0 && !DNS_IsValidQueryName(queryName)) {
         if (pQueryResults) {
             pQueryResults->QueryStatus = DNS_ERROR_RCODE_NAME_ERROR;
             pQueryResults->pQueryRecords = NULL;
@@ -5590,7 +5590,7 @@ _FX DNS_STATUS WINAPI DNSAPI_DnsQueryRaw(
         return __sys_DnsQueryRaw(pQueryRequest, pCancelHandle);
     }
 
-    if (DNS_FilterEnabled && !DNS_IsValidQueryName(domain)) {
+    if (DNS_HasResolverRules() && !DNS_IsValidQueryName(domain)) {
         BYTE tempQuery[512];
         const BYTE* queryPtr = NULL;
         int queryLen = 0;
@@ -7005,6 +7005,12 @@ static GAI_NAME_CHECK_RESULT GAI_PrepareNameLwrForCheck(
     if (!pName || !nameLwrOut || !excludedFromFilteringOut || !excludeModeOut)
         return GAI_NAME_CHECK_PASSTHROUGH_SYS;
 
+    if (!DNS_HasResolverRules()) {
+        if (passthroughReasonOut)
+            *passthroughReasonOut = L"no filter match";
+        return GAI_NAME_CHECK_PASSTHROUGH_SYS;
+    }
+
     // AI_NUMERICHOST: caller asserts the hostname is already a numeric IP literal.
     // If set and the name is NOT numeric, the system returns WSAHOST_NOT_FOUND.
     // We MUST match this behavior. Applications like ping.exe first probe with
@@ -7339,7 +7345,18 @@ static BOOLEAN GAI_IsNoAddressStatus(INT status)
     return status == WSAHOST_NOT_FOUND || status == WSANO_DATA;
 }
 
-// The merge has already cloned native ExW results into one-block private nodes.
+static BOOLEAN GAI_ShouldFilterExAddress(const WCHAR* domain, const ADDRINFOEXW* current, IP_ADDRESS* ip)
+{
+    int addressSize = current->ai_family == AF_INET ? sizeof(SOCKADDR_IN) :
+        current->ai_family == AF_INET6 ? sizeof(SOCKADDR_IN6_LH) : 0;
+    return addressSize && current->ai_addr && current->ai_addrlen >= (SIZE_T)addressSize &&
+        current->ai_addr->sa_family == current->ai_family &&
+        WSA_GetIP((const short*)current->ai_addr, addressSize, ip) &&
+        DNS_Rebind_ShouldFilterIpForDomain(domain, ip, (ADDRESS_FAMILY)current->ai_family);
+}
+
+// Leave provider-owned chains intact unless an address must be removed.
+// Only private copies can be unlinked and freed one node at a time.
 static INT GAI_FilterAddrInfoExForRebind(const WCHAR* domain, PADDRINFOEXW* result)
 {
     if (!DNS_Rebind_IsEnabledForDomain(domain))
@@ -7353,12 +7370,7 @@ static INT GAI_FilterAddrInfoExForRebind(const WCHAR* domain, PADDRINFOEXW* resu
     while (*link) {
         PADDRINFOEXW current = *link;
         IP_ADDRESS ip;
-        int addressSize = current->ai_family == AF_INET ? sizeof(SOCKADDR_IN) :
-            current->ai_family == AF_INET6 ? sizeof(SOCKADDR_IN6_LH) : 0;
-        if (addressSize && current->ai_addr && current->ai_addrlen >= (SIZE_T)addressSize &&
-            current->ai_addr->sa_family == current->ai_family &&
-            WSA_GetIP((const short*)current->ai_addr, addressSize, &ip) &&
-            DNS_Rebind_ShouldFilterIpForDomain(domain, &ip, (ADDRESS_FAMILY)current->ai_family)) {
+        if (GAI_ShouldFilterExAddress(domain, current, &ip)) {
             DNS_Rebind_AppendFilteredIpMsg(filteredMessage, ARRAYSIZE(filteredMessage),
                 (ADDRESS_FAMILY)current->ai_family, &ip);
             *link = current->ai_next;
@@ -7395,6 +7407,30 @@ static INT GAI_FilterAddrInfoExForRebind(const WCHAR* domain, PADDRINFOEXW* resu
     // With no permitted native addresses, no native name is published either.
     WSA_FreeAddrInfoExW(canonicalOwner);
     return status;
+}
+
+static INT GAI_SanitizeNativeExW(const WCHAR* domain, PADDRINFOEXW* result)
+{
+    for (PADDRINFOEXW node = *result; node; node = node->ai_next) {
+        IP_ADDRESS ip;
+        if (!GAI_ShouldFilterExAddress(domain, node, &ip))
+            continue;
+
+        PADDRINFOEXW copy = NULL;
+        BOOLEAN cloned = GAI_CloneAddrInfo(*result, TRUE, (PVOID*)&copy, NULL);
+        WSA_FreeAddrInfoExW(*result);
+        *result = NULL;
+        if (!cloned)
+            return WSA_NOT_ENOUGH_MEMORY;
+        INT status = GAI_FilterAddrInfoExForRebind(domain, &copy);
+        if (status) {
+            WSA_FreeAddrInfoExW(copy);
+            return status;
+        }
+        *result = copy;
+        return copy ? 0 : WSAHOST_NOT_FOUND;
+    }
+    return 0;
 }
 
 // Consumes both chains on every path, preserving errors other than no-address.
@@ -7512,13 +7548,14 @@ typedef struct _GAI_MIXED_EX {
     PADDRINFOEXW* UserResult;
     LPLOOKUPSERVICE_COMPLETION_ROUTINE UserCompletion;
     HANDLE UserEvent;
-    WCHAR Domain[256];
+    BOOLEAN NativeOnly;
     BOOLEAN Started;
     BOOLEAN NativeDone;
     BOOLEAN Published;
     BOOLEAN Registered;
     INT NativeStatus;
     INT PublishedStatus;
+    WCHAR Domain[1];
 } GAI_MIXED_EX;
 
 // Active cancellation handles only. WSA_LookupMap_CritSec also guards this list.
@@ -7572,10 +7609,19 @@ static BOOLEAN GAI_PublishMixedEx(GAI_MIXED_EX* context, PADDRINFOEXW result, IN
 static INT GAI_FinishMixedEx(GAI_MIXED_EX* context, INT nativeStatus, BOOLEAN notify)
 {
     PADDRINFOEXW result = NULL;
-    INT status = GAI_MergeAddrInfo(context->RedirectResult, context->RedirectStatus,
-        context->NativeResult, nativeStatus, context->Domain, TRUE, (PVOID*)&result);
-    context->RedirectResult = NULL;
-    context->NativeResult = NULL;
+    INT status = nativeStatus;
+    if (context->NativeOnly) {
+        if (!status) {
+            result = context->NativeResult;
+            context->NativeResult = NULL;
+            status = GAI_SanitizeNativeExW(context->Domain, &result);
+        }
+    } else {
+        status = GAI_MergeAddrInfo(context->RedirectResult, context->RedirectStatus,
+            context->NativeResult, nativeStatus, context->Domain, TRUE, (PVOID*)&result);
+        context->RedirectResult = NULL;
+        context->NativeResult = NULL;
+    }
     if (GAI_PublishMixedEx(context, result, status)) {
         if (notify) GAI_NotifyMixedEx(context);
         GAI_UnregisterMixedEx(context);
@@ -7625,16 +7671,103 @@ _FX INT WSAAPI WSA_GetAddrInfoExCancel(LPHANDLE handle)
     }
     if (!context) return __sys_GetAddrInfoExCancel(handle);
 
-    BOOLEAN cancelled = GAI_PublishMixedEx(context, NULL, WSA_E_CANCELLED);
-    if (cancelled) {
-        // A late native callback still owns its reference and discards results.
-        // Native may already have completed while we won aggregate publication.
-        if (!nativeDone) __sys_GetAddrInfoExCancel(&nativeHandle);
-        GAI_NotifyMixedEx(context);
-        GAI_UnregisterMixedEx(context);
-    }
+    // The native completion owns publication even when cancellation races it.
+    // A failed cancellation must leave an outstanding lookup intact.
+    INT status = nativeDone ? WSA_INVALID_HANDLE : __sys_GetAddrInfoExCancel(&nativeHandle);
     GAI_ReleaseMixedEx(context);
-    return cancelled ? 0 : WSA_INVALID_HANDLE;
+    return status;
+}
+
+static INT GAI_StartAsyncExW(GAI_MIXED_EX* context, PCWSTR service, DWORD nameSpace,
+    LPGUID provider, const ADDRINFOEXW* hints, struct timeval* timeout, LPHANDLE handle)
+{
+    LPOVERLAPPED overlapped = context->UserOverlapped;
+    PADDRINFOEXW* result = context->UserResult;
+    // Winsock receives our callback, so it cannot reset the caller's event.
+    if (!context->UserCompletion && !ResetEvent(context->UserEvent))
+        return WSAEINVAL;
+    overlapped->Pointer = result;
+    overlapped->InternalHigh = WSAEINPROGRESS;
+    InterlockedExchangePointer((PVOID volatile*)&overlapped->Internal, (PVOID)&GAI_MixedExStatusTag);
+    InterlockedIncrement(&context->RefCount);
+    INT status = GAI_CallSysExW(context->Domain, service, nameSpace, provider, hints,
+        &context->NativeResult, timeout, &context->NativeOverlapped, GAI_MixedExCompletion,
+        &context->NativeHandle, TRUE);
+    EnterCriticalSection(&WSA_LookupMap_CritSec);
+    BOOLEAN callbackOwnsRef = status == WSA_IO_PENDING || context->NativeDone;
+    context->Started = TRUE;
+    BOOLEAN finish = status != WSA_IO_PENDING || context->NativeDone;
+    INT finalStatus = context->NativeDone ? context->NativeStatus : status;
+    if (status == WSA_IO_PENDING && !context->NativeDone && handle && context->NativeHandle) {
+        context->Next = GAI_MixedExPending;
+        GAI_MixedExPending = context;
+        context->Registered = TRUE;
+        *handle = context->NativeHandle;
+    }
+    LeaveCriticalSection(&WSA_LookupMap_CritSec);
+    if (!callbackOwnsRef) GAI_ReleaseMixedEx(context);
+    if (finish) {
+        INT mergedStatus = GAI_FinishMixedEx(context, finalStatus, status == WSA_IO_PENDING);
+        if (status != WSA_IO_PENDING) status = mergedStatus;
+    }
+    return status;
+}
+
+static GAI_MIXED_EX* GAI_CreateExContext(PCWSTR name, PADDRINFOEXW* result,
+    LPOVERLAPPED overlapped, LPLOOKUPSERVICE_COMPLETION_ROUTINE completion)
+{
+    SIZE_T length = wcslen(name);
+    if (length > (MAXDWORD - sizeof(GAI_MIXED_EX)) / sizeof(WCHAR))
+        return NULL;
+    GAI_MIXED_EX* context = Dll_Alloc((ULONG)(sizeof(GAI_MIXED_EX) + length * sizeof(WCHAR)));
+    if (!context) return NULL;
+    memset(context, 0, sizeof(*context));
+    context->RefCount = 1;
+    context->UserResult = result;
+    context->UserOverlapped = overlapped;
+    context->UserCompletion = completion;
+    context->UserEvent = overlapped ? overlapped->hEvent : NULL;
+    wmemcpy(context->Domain, name, length + 1);
+    return context;
+}
+
+static INT GAI_SysExWithRebind(PCWSTR name, PCWSTR service, DWORD nameSpace, LPGUID provider,
+    const ADDRINFOEXW* hints, PADDRINFOEXW* result, struct timeval* timeout,
+    LPOVERLAPPED overlapped, LPLOOKUPSERVICE_COMPLETION_ROUTINE completion,
+    LPHANDLE handle, BOOLEAN async)
+{
+    // Let Winsock validate unsupported or inconsistent completion parameters.
+    if (!name || !result || !DNS_Rebind_IsEnabledForDomain(name) ||
+        (async && (!__sys_GetAddrInfoExOverlappedResult || !__sys_GetAddrInfoExCancel ||
+            !overlapped || (completion ? overlapped->hEvent != NULL : overlapped->hEvent == NULL))))
+        return GAI_CallSysExW(name, service, nameSpace, provider, hints, result, timeout,
+            overlapped, completion, handle, async);
+
+    INT status;
+    if (!async) {
+        status = GAI_CallSysExW(name, service, nameSpace, provider, hints, result, timeout,
+            NULL, NULL, handle, FALSE);
+        if (status) return status;
+        status = GAI_SanitizeNativeExW(name, result);
+    } else {
+        *result = NULL;
+        if (handle) *handle = NULL;
+        if (!completion && Obj_GetObjectType(overlapped->hEvent) != OBJ_TYPE_EVENT)
+            status = WSAEINVAL;
+        else {
+            GAI_MIXED_EX* context = WSA_EnsureLookupMapInitialized()
+                ? GAI_CreateExContext(name, result, overlapped, completion) : NULL;
+            if (!context)
+                status = WSA_NOT_ENOUGH_MEMORY;
+            else {
+                context->NativeOnly = TRUE;
+                status = GAI_StartAsyncExW(context, service, nameSpace, provider, hints, timeout, handle);
+                GAI_ReleaseMixedEx(context);
+            }
+        }
+    }
+    if (__sys_WSASetLastError) __sys_WSASetLastError(status);
+    return status;
 }
 
 static INT GAI_ResolveMixedExW(PCWSTR name, PCWSTR service, DWORD nameSpace, LPGUID provider,
@@ -7662,16 +7795,8 @@ static INT GAI_ResolveMixedExW(PCWSTR name, PCWSTR service, DWORD nameSpace, LPG
         return WSAEINVAL;
     }
     if (!WSA_EnsureLookupMapInitialized()) return WSA_NOT_ENOUGH_MEMORY;
-    GAI_MIXED_EX* context = (GAI_MIXED_EX*)Dll_Alloc(sizeof(GAI_MIXED_EX));
+    GAI_MIXED_EX* context = GAI_CreateExContext(name, result, overlapped, completion);
     if (!context) return WSA_NOT_ENOUGH_MEMORY;
-    memset(context, 0, sizeof(*context));
-    context->RefCount = 1; // Caller; native completion takes a separate reference below.
-    context->UserResult = result;
-    context->UserOverlapped = overlapped;
-    context->UserCompletion = completion;
-    context->UserEvent = overlapped ? overlapped->hEvent : NULL;
-    // The name precheck already bounded this string to 255 WCHARs.
-    wmemcpy(context->Domain, name, wcslen(name) + 1);
     if (hints) {
         // Read the base fields only, never our private EX2 tail in a caller's hints.
         context->NativeHints.ai_flags = hints->ai_flags;
@@ -7719,30 +7844,7 @@ static INT GAI_ResolveMixedExW(PCWSTR name, PCWSTR service, DWORD nameSpace, LPG
         *result = merged;
     } else {
         GAI_LogPassthrough(L"GetAddrInfoExW", name, context->NativeHints.ai_family, L"type not in filter");
-        overlapped->Pointer = result;
-        overlapped->InternalHigh = WSAEINPROGRESS;
-        InterlockedExchangePointer((PVOID volatile*)&overlapped->Internal, (PVOID)&GAI_MixedExStatusTag);
-        InterlockedIncrement(&context->RefCount);
-        status = GAI_CallSysExW(name, service, nameSpace, provider, &context->NativeHints,
-            &context->NativeResult, timeout, &context->NativeOverlapped, GAI_MixedExCompletion,
-            &context->NativeHandle, TRUE);
-        EnterCriticalSection(&WSA_LookupMap_CritSec);
-        BOOLEAN callbackOwnsRef = status == WSA_IO_PENDING || context->NativeDone;
-        context->Started = TRUE;
-        BOOLEAN finish = status != WSA_IO_PENDING || context->NativeDone;
-        INT finalStatus = context->NativeDone ? context->NativeStatus : status;
-        if (status == WSA_IO_PENDING && !context->NativeDone && handle && context->NativeHandle) {
-            context->Next = GAI_MixedExPending;
-            GAI_MixedExPending = context;
-            context->Registered = TRUE;
-            *handle = context->NativeHandle;
-        }
-        LeaveCriticalSection(&WSA_LookupMap_CritSec);
-        if (!callbackOwnsRef) GAI_ReleaseMixedEx(context);
-        if (finish) {
-            INT mergedStatus = GAI_FinishMixedEx(context, finalStatus, status == WSA_IO_PENDING);
-            if (status != WSA_IO_PENDING) status = mergedStatus;
-        }
+        status = GAI_StartAsyncExW(context, service, nameSpace, provider, &context->NativeHints, timeout, handle);
     }
     GAI_ReleaseMixedEx(context);
     if (__sys_WSASetLastError) __sys_WSASetLastError(status);
@@ -7771,12 +7873,17 @@ _FX INT WSAAPI WSA_GetAddrInfoW(
     // Check if we're being called from within system's getaddrinfo (ANSI)
     // If so, passthrough to avoid returning our private heap allocations
     // that the system will try to free during ANSI conversion
-    if (WSA_SystemGetAddrInfoDepth > 0) {
+    if (WSA_GetResolverFlags() & WSA_IN_SYSTEM_ANSI) {
         return __sys_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     }
     
-    if (!DNS_FilterEnabled || !pNodeName || !ppResult) {
+    if ((!DNS_FilterEnabled && !DNS_Rebind_IsEnabled()) || !pNodeName || !ppResult) {
         return __sys_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
+    }
+
+    if (!DNS_HasResolverRules()) {
+        GAI_LogPassthrough(L"GetAddrInfoW", pNodeName, family, L"no filter match");
+        return GAI_SysPassthroughWithRebind(pNodeName, pServiceName, pHints, ppResult);
     }
 
     // Convert to lowercase for checking
@@ -7950,7 +8057,7 @@ _FX INT WSAAPI WSA_getaddrinfo(
     const ADDRINFOA* pHints,
     PADDRINFOA*     ppResult)
 {
-    if (DNS_FilterEnabled && pNodeName) {
+    if (DNS_HasResolverRules() && pNodeName) {
         int family = pHints ? pHints->ai_family : AF_UNSPEC;
         int wlen = MultiByteToWideChar(CP_ACP, 0, pNodeName, -1, NULL, 0);
         if (wlen <= 0 || wlen >= 512) {
@@ -7972,15 +8079,18 @@ _FX INT WSAAPI WSA_getaddrinfo(
             Dll_Free(nodeW);
     }
 
-    // Increment re-entrancy counter before calling system
-    // System's getaddrinfo will internally call GetAddrInfoW, which we hook
-    // We need to passthrough in that case to avoid heap allocation mismatches
-    InterlockedIncrement(&WSA_SystemGetAddrInfoDepth);
-    
+    // The system converts its own wide results to ANSI. Keep that nested
+    // lookup on the system heap without affecting other resolver threads.
+    THREAD_DATA* data = Dll_GetTlsData(NULL);
+    BOOLEAN previous = data ? data->dns_in_getaddrinfoex : 0;
+    if (data)
+        data->dns_in_getaddrinfoex |= WSA_IN_SYSTEM_ANSI;
     INT result = __sys_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
+    if (data)
+        data->dns_in_getaddrinfoex = previous;
 
     // Post-sanitize system results for rebind protection (ANSI callers).
-    if (result == 0 && ppResult && *ppResult && pNodeName && DNS_FilterEnabled) {
+    if (result == 0 && ppResult && *ppResult && pNodeName && DNS_Rebind_IsEnabled()) {
         int wlen = MultiByteToWideChar(CP_ACP, 0, pNodeName, -1, NULL, 0);
         if (wlen > 0 && wlen < 512) {
             WCHAR* nodeW = (WCHAR*)Dll_AllocTemp((ULONG)(wlen * sizeof(WCHAR)));
@@ -7997,9 +8107,7 @@ _FX INT WSAAPI WSA_getaddrinfo(
                 __sys_WSASetLastError(WSAHOST_NOT_FOUND);
         }
     }
-    
-    InterlockedDecrement(&WSA_SystemGetAddrInfoDepth);
-    
+
     return result;
 }
 
@@ -8034,15 +8142,8 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
     
     // Check basic preconditions - passthrough if not filterable
     if (!DNS_FilterEnabled || !pName || !ppResult) {
-        if (isAsync) {
-            return WSA_CallSysGetAddrInfoExW_WithReentrancyFlag(
-                pName, pServiceName, dwNameSpace, lpNspId,
-                hints, ppResult, timeout, lpOverlapped,
-                lpCompletionRoutine, lpHandle);
-        }
-        return __sys_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId,
-                                     hints, ppResult, timeout, lpOverlapped,
-                                     lpCompletionRoutine, lpHandle);
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
+            hints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpHandle, isAsync);
     }
 
     WCHAR* nameLwr = NULL;
@@ -8075,7 +8176,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
             GAI_LogPassthrough(L"GetAddrInfoExW", pName, family, passthroughReason);
         if (nameLwr)
             Dll_Free(nameLwr);
-        return GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                               hints, ppResult, timeout, lpOverlapped,
                               lpCompletionRoutine, lpHandle, isAsync);
     }
@@ -8084,7 +8185,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
         if (nameLwr)
             Dll_Free(nameLwr);
 
-        INT result = GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        INT result = GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                                     hints, ppResult, timeout, lpOverlapped,
                                     lpCompletionRoutine, lpHandle, isAsync);
 
@@ -8121,7 +8222,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
         // EncDns disabled - passthrough to system DNS
         GAI_LogPassthrough(L"GetAddrInfoExW", pName, family, L"no filter match");
         Dll_Free(nameLwr);
-        return GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                               hints, ppResult, timeout, lpOverlapped,
                               lpCompletionRoutine, lpHandle, isAsync);
     }
@@ -8140,7 +8241,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
         // EncDns disabled - passthrough to system DNS
         GAI_LogPassthrough(L"GetAddrInfoExW", pName, family, L"no certificate");
         Dll_Free(nameLwr);
-        return GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                               hints, ppResult, timeout, lpOverlapped,
                               lpCompletionRoutine, lpHandle, isAsync);
     }
@@ -8149,7 +8250,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
     PVOID* aux = Pattern_Aux(found);
     if (!aux || !*aux) {
         Dll_Free(nameLwr);
-        return GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                               hints, ppResult, timeout, lpOverlapped,
                               lpCompletionRoutine, lpHandle, isAsync);
     }
@@ -8197,7 +8298,7 @@ _FX INT WSAAPI WSA_GetAddrInfoExW(
             return encResult;
         }
         GAI_LogPassthrough(L"GetAddrInfoExW", pName, family, L"type not in filter");
-        return GAI_CallSysExW(pName, pServiceName, dwNameSpace, lpNspId,
+        return GAI_SysExWithRebind(pName, pServiceName, dwNameSpace, lpNspId,
                               hints, ppResult, timeout, lpOverlapped,
                               lpCompletionRoutine, lpHandle, isAsync);
     }
