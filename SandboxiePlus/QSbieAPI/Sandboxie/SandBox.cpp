@@ -31,7 +31,6 @@ typedef long NTSTATUS;
 
 #include "../Helpers/NtIO.h"
 
-static void CSandBox__CleanBoxAsync(const CSbieProgressPtr& pProgress, const QStringList& BoxFolders);
 static void CSandBox__DeleteSnapshotAsync(const CSbieProgressPtr& pProgress, const QString& BoxPath, const QString& ID);
 static void CSandBox__MergeSnapshotAsync(const CSbieProgressPtr& pProgress, const QString& BoxPath, const QString& TargetID, const QString& SourceID, const QPair<const QString, class CSbieAPI*>& params);
 
@@ -143,50 +142,79 @@ void CSbieAPI::BoxOpenBox(CSandBox* pBox)
 	}
 }
 
+struct SCleanupBoxContext
+{
+	QString name;
+	QString regRoot;
+	QString fileRoot;
+};
+
+static void CSandBox__CleanBoxAsync(const CSbieProgressPtr& pProgress, const QStringList& BoxFolders,
+	const SCleanupBoxContext& boxContext);
+
 SB_PROGRESS CSbieAPI::BoxCleanBoxFolders(CSandBox* pBox, const QStringList& BoxFolders)
 {
 	CSbieProgressPtr pProgress = CSbieProgressPtr(new CSbieProgress());
-	QtConcurrent::run(CSandBox__CleanBoxAsync, pProgress, BoxFolders);
+	const SCleanupBoxContext boxContext = { pBox->GetName(), pBox->GetRegRoot(), pBox->GetFileRoot() };
+	QtConcurrent::run(CSandBox__CleanBoxAsync, pProgress, BoxFolders, boxContext);
 	return SB_PROGRESS(OP_ASYNC, pProgress);
 }
 
-SB_STATUS CSandBox__DeleteFolder(const CSbieProgressPtr& pProgress, const QString& Folder)
+SB_STATUS CSandBox__DeleteFolder(const CSbieProgressPtr& pProgress, const QString& Folder, bool queryOwners = false)
 {
-	if (!QDir().exists(Folder))
+	const QString NativeFolder = QDir::toNativeSeparators(Folder);
+	QFileInfo FileInfo(NativeFolder);
+	if (!FileInfo.exists() && !FileInfo.isSymLink())
 		return SB_OK;
 
-	pProgress->ShowMessage(CSandBox::tr("Waiting for folder: %1").arg(Folder));
+	SNtObject ntObject(L"\\??\\" + NativeFolder.toStdWString());
 
-	SNtObject ntObject(L"\\??\\" + Folder.toStdWString());
-
-	NtIo_WaitForFolder(&ntObject.attr, 10, [](const WCHAR* info, void* param) {
-		return !((CSbieProgress*)param)->IsCanceled(); 
-	}, pProgress.data());
+	if (FileInfo.isDir() && !FileInfo.isSymLink()) {
+		pProgress->ShowMessage(CSandBox::tr("Waiting for folder: %1").arg(Folder));
+		NtIo_WaitForFolder(&ntObject.attr, 10, [](const WCHAR* info, void* param) {
+			return !((CSbieProgress*)param)->IsCanceled();
+		}, pProgress.data());
+	}
 
 	if (pProgress->IsCanceled())
 		return SB_ERR(SB_DeleteError, QVariantList() << Folder, STATUS_CANCELLED);
 
-	pProgress->ShowMessage(CSandBox::tr("Deleting folder: %1").arg(Folder));
+	pProgress->ShowMessage(CSandBox::tr("Deleting: %1").arg(Folder));
 
-	NTSTATUS status = NtIo_DeleteFolderRecursively(&ntObject.attr, [](const WCHAR* info, void* param) {
+	SNtDeleteFailure failure;
+	failure.queryOwners = queryOwners;
+	NTSTATUS status = NtIo_DeleteFileEx(ntObject, &failure, [](const WCHAR* info, void* param) {
 		CSbieProgress* pProgress = (CSbieProgress*)param;
 		pProgress->ShowMessage(CSandBox::tr("Deleting folder: %1").arg(QString::fromWCharArray(info)));
 		return !pProgress->IsCanceled(); 
 	}, pProgress.data());
 
-	if (!NT_SUCCESS(status))
-		return SB_ERR(SB_DeleteError, QVariantList() << Folder, status);
+	if (!NT_SUCCESS(status)) {
+		QString failedPath = NativeFolder;
+		if (!failure.relativePath.empty()) {
+			if (!failedPath.endsWith('\\'))
+				failedPath += '\\';
+			failedPath += QString::fromStdWString(failure.relativePath);
+		}
+		QVariantList args;
+		args << failedPath;
+		if (!failure.owners.isEmpty() || !failure.fileId.isEmpty())
+			args << failure.owners << failure.fileId;
+		return SB_ERR(SB_DeleteError, args, status);
+	}
 	return SB_OK;
 }
 
-static void CSandBox__CleanBoxAsync(const CSbieProgressPtr& pProgress, const QStringList& BoxFolders)
+static void CSandBox__CleanBoxAsync(const CSbieProgressPtr& pProgress, const QStringList& BoxFolders,
+	const SCleanupBoxContext& boxContext)
 {
-	SB_STATUS Status;
+	SB_STATUS Status = SB_OK;
 
 	foreach(const QString& Folder, BoxFolders)
 	{
-		for (int i = 0; i < 10; i++) {
-			Status = CSandBox__DeleteFolder(pProgress, Folder);
+		const int attempts = 10;
+		for (int i = 0; i < attempts; i++) {
+			Status = CSandBox__DeleteFolder(pProgress, Folder, i == attempts - 1);
 			if (!Status.IsError() || Status.GetStatus() == STATUS_CANCELLED)
 				break;
 			
@@ -196,7 +224,27 @@ static void CSandBox__CleanBoxAsync(const CSbieProgressPtr& pProgress, const QSt
 		if (Status.IsError())
 			break;
 	}
-
+	// Carry values, not the box or API object, across asynchronous cleanup.
+	if (Status.GetMsgCode() == SB_DeleteError && Status.GetStatus() != STATUS_CANCELLED &&
+		!boxContext.fileRoot.isEmpty()) {
+		QVariantList args = Status.GetArgs();
+		const QByteArray fileId = args.size() == 3 ? args.takeLast().toByteArray() : QByteArray();
+		const QString path = args.value(0).toString();
+		const QString hive = QDir::toNativeSeparators(boxContext.fileRoot) + "\\RegHive";
+		if (path.compare(hive, Qt::CaseInsensitive) == 0 ||
+			path.compare(hive + ".LOG", Qt::CaseInsensitive) == 0 ||
+			path.compare(hive + ".LOG1", Qt::CaseInsensitive) == 0 ||
+			path.compare(hive + ".LOG2", Qt::CaseInsensitive) == 0) {
+			if (args.size() == 1)
+				args << QVariantMap();
+			args << boxContext.name << boxContext.regRoot << boxContext.fileRoot;
+		}
+		// Keep the existing five-field hive discriminator for the troubleshooting wizard.
+		if (!fileId.isEmpty())
+			args << QVariantMap{{"box", boxContext.name}, {"root", boxContext.fileRoot},
+				{"key", boxContext.regRoot}, {"id", fileId}};
+		Status = SB_ERR(SB_DeleteError, args, Status.GetStatus());
+	}
 	pProgress->Finish(Status);
 }
 

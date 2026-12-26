@@ -32,6 +32,7 @@ typedef long NTSTATUS;
 #include "../QBoxBase/SbieDefs.h"
 
 #include "..\..\Sandboxie\common\win32_ntddk.h"
+#include "Helpers/NtIO.h"
 #include "..\..\Sandboxie\common\defines.h"
 
 #include "..\..\Sandboxie\core\drv\api_defs.h"
@@ -1547,6 +1548,424 @@ SB_STATUS CSbieAPI__QueryBoxPath(SSbieAPI* m, const WCHAR *box_name, WCHAR *out_
 	return SB_OK;
 }
 
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& expectedFileRoot) const
+{
+	return QueryBoxHiveState(boxName, regRoot, expectedFileRoot, nullptr);
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& expectedFileRoot, QVariantMap* registryOwners) const
+{
+	return QueryBoxHiveState(boxName, regRoot, expectedFileRoot, registryOwners, nullptr);
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& expectedFileRoot, QVariantMap* registryOwners, SHiveRetry* retry) const
+{
+	return QueryBoxHiveState(boxName, regRoot, expectedFileRoot, registryOwners, retry, nullptr);
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& expectedFileRoot, QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe) const
+{
+	return ReadBoxHiveState(boxName, regRoot, expectedFileRoot, registryOwners, retry, probe, nullptr);
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& expectedFileRoot,
+	QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe, SHivePaths& paths) const
+{
+	paths = SHivePaths();
+	return ReadBoxHiveState(boxName, regRoot, expectedFileRoot, registryOwners, retry, probe, nullptr, &paths);
+}
+
+bool CSbieAPI::QueryCleanupFileOwners(const CSandBoxPtr& box, const QString& relative, QByteArray& fileId, QVariantMap& owners) const
+{
+	owners.clear();
+	fileId.clear();
+	if (!box || !box->IsEnabled() || box->GetName().isEmpty() || box->GetName().size() > BOXNAME_COUNT - 2)
+		return false;
+
+	// Resolve the current caller's roots in the driver, not from a recorded DOS path.
+	WCHAR name[BOXNAME_COUNT] = {}, path[2048] = {}, key[MAX_REG_ROOT_LEN] = {};
+	box->GetName().toWCharArray(name);
+	__declspec(align(8)) UNICODE_STRING64 file = { 0, sizeof(path), (ULONG64)(ULONG_PTR)path };
+	__declspec(align(8)) UNICODE_STRING64 reg = { 0, sizeof(key), (ULONG64)(ULONG_PTR)key };
+	__declspec(align(8)) ULONG64 parms[API_NUM_ARGS] = {};
+	auto args = (API_QUERY_BOX_HIVE_ARGS*)parms;
+	ULONG flags = 0;
+	args->func_code = API_QUERY_BOX_HIVE;
+	args->box_name.val64 = (ULONG64)(ULONG_PTR)name;
+	args->file_path.val64 = (ULONG64)(ULONG_PTR)&file;
+	args->key_path.val64 = (ULONG64)(ULONG_PTR)&reg;
+	args->flags.val64 = (ULONG64)(ULONG_PTR)&flags;
+	if (m->IoControl(parms) != STATUS_SUCCESS || !file.Length || file.Length >= sizeof(path) ||
+		!reg.Length || reg.Length >= sizeof(key))
+		return false;
+	const QString root = QString::fromWCharArray(path, file.Length / sizeof(WCHAR));
+	if (box->GetRegRoot().compare(QString::fromWCharArray(key, reg.Length / sizeof(WCHAR)), Qt::CaseInsensitive) ||
+		QDir::toNativeSeparators(box->GetFileRoot()).compare(QDir::toNativeSeparators(Nt2DosPath(root)), Qt::CaseInsensitive))
+		return false;
+	return NtIo_QueryCleanupOwners(root, relative, fileId, owners);
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveProgress(const QString& boxName, const QString& regRoot,
+	const QString& fileRoot, int& delayMs) const
+{
+	delayMs = -1;
+	return ReadBoxHiveState(boxName, regRoot, fileRoot, nullptr, nullptr, nullptr, &delayMs);
+}
+
+// Inspect the junction itself rather than following a redirected file or using a cached root.
+static bool HiveJunctionMatches(const QString& root, const QString& target)
+{
+	HANDLE handle = CreateFileW((LPCWSTR)root.utf16(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+		return false;
+
+	__declspec(align(8)) BYTE data[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+	DWORD bytes = 0;
+	const bool ok = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data, sizeof(data), &bytes, nullptr);
+	CloseHandle(handle);
+	const auto* reparse = reinterpret_cast<const REPARSE_DATA_BUFFER*>(data);
+	const size_t header = FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
+	if (!ok || bytes < header || reparse->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT ||
+		reparse->ReparseDataLength + 8u != bytes)
+		return false;
+	const auto& point = reparse->MountPointReparseBuffer;
+	if (point.SubstituteNameOffset % sizeof(WCHAR) || point.SubstituteNameLength % sizeof(WCHAR) ||
+		header + point.SubstituteNameOffset + point.SubstituteNameLength > bytes)
+		return false;
+	return QString::fromWCharArray(point.PathBuffer + point.SubstituteNameOffset / sizeof(WCHAR),
+		point.SubstituteNameLength / sizeof(WCHAR)).compare(target, Qt::CaseInsensitive) == 0;
+}
+
+CSbieAPI::EHiveState CSbieAPI::ReadBoxHiveState(const QString& boxName, const QString& regRoot,
+	const QString& expectedFileRoot, QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe, int* delayMs, SHivePaths* paths) const
+{
+	if (probe)
+		*probe = eProbeUnknown;
+	if (retry)
+		*retry = SHiveRetry();
+	if (registryOwners)
+		registryOwners->clear();
+	if (boxName.isEmpty() || boxName.size() > BOXNAME_COUNT - 2 || regRoot.isEmpty())
+		return eHiveUnknown;
+
+	// The driver expands both roots for this caller. Do not diagnose a stale
+	// cleanup request against a different configuration or drive mapping.
+	WCHAR name[BOXNAME_COUNT] = {};
+	boxName.toWCharArray(name);
+	WCHAR fileRoot[2048] = {};
+	WCHAR keyRoot[MAX_REG_ROOT_LEN] = {};
+	__declspec(align(8)) UNICODE_STRING64 file = { 0, sizeof(fileRoot), (ULONG64)(ULONG_PTR)fileRoot };
+	__declspec(align(8)) UNICODE_STRING64 key = { 0, sizeof(keyRoot), (ULONG64)(ULONG_PTR)keyRoot };
+	__declspec(align(8)) ULONG64 parms[API_NUM_ARGS] = {};
+	API_QUERY_BOX_HIVE_ARGS* args = (API_QUERY_BOX_HIVE_ARGS*)parms;
+	ULONG flags = 0;
+	__declspec(align(8)) ULONG64 cookie = 0;
+	LONG delay = -1;
+	args->func_code = delayMs ? API_QUERY_BOX_HIVE_PROGRESS : (retry ? API_QUERY_BOX_HIVE_RETRY : API_QUERY_BOX_HIVE);
+	if (delayMs)
+		args->retry_delay_ms.val64 = (ULONG64)(ULONG_PTR)&delay;
+	args->retry_cookie.val64 = (ULONG64)(ULONG_PTR)&cookie;
+	args->box_name.val64 = (ULONG64)(ULONG_PTR)name;
+	args->file_path.val64 = (ULONG64)(ULONG_PTR)&file;
+	args->key_path.val64 = (ULONG64)(ULONG_PTR)&key;
+	args->flags.val64 = (ULONG64)(ULONG_PTR)&flags;
+	NTSTATUS snapshotStatus;
+	auto readSnapshot = [&](QString& root) {
+		if (args->func_code != API_QUERY_BOX_HIVE_MOUNT)
+			file.Length = 0;
+		key.Length = 0;
+		snapshotStatus = m->IoControl(parms);
+		if (snapshotStatus != STATUS_SUCCESS || !file.Length || !key.Length ||
+			file.Length >= sizeof(fileRoot) || key.Length >= sizeof(keyRoot))
+			return false;
+		root = QString::fromWCharArray(fileRoot, file.Length / sizeof(WCHAR));
+		return regRoot.compare(QString::fromWCharArray(keyRoot, key.Length / sizeof(WCHAR)), Qt::CaseInsensitive) == 0;
+	};
+
+	QString nativeRoot;
+	if (!readSnapshot(nativeRoot)) {
+		// Older drivers can still provide diagnostics, never a retry.
+		if (!retry && !delayMs)
+			return eHiveUnknown;
+		delay = -1;
+		args->func_code = API_QUERY_BOX_HIVE;
+		cookie = 0;
+		if (!readSnapshot(nativeRoot))
+			return eHiveUnknown;
+	}
+	const ULONG64 initialCookie = cookie;
+	const ULONG initialFlags = flags;
+
+	if (QDir::toNativeSeparators(expectedFileRoot).compare(
+			QDir::toNativeSeparators(Nt2DosPath(nativeRoot)), Qt::CaseInsensitive) != 0)
+		return eHiveUnknown;
+
+	// A driver record alone does not establish that Windows still has the hive.
+	HKEY list;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\hivelist",
+			0, KEY_QUERY_VALUE, &list) != ERROR_SUCCESS)
+		return eHiveUnknown;
+	WCHAR backing[2048] = {};
+	DWORD type = 0, bytes = sizeof(backing);
+	LONG rc = RegQueryValueExW(list, keyRoot, NULL, &type, (BYTE*)backing, &bytes);
+	RegCloseKey(list);
+	if (delayMs && rc == ERROR_FILE_NOT_FOUND && !initialFlags) {
+		// Neither a failed probe nor a transition between snapshots proves absence.
+		QString confirmed;
+		if (readSnapshot(confirmed) && !flags && confirmed.compare(nativeRoot, Qt::CaseInsensitive) == 0)
+			return eHiveNotMounted;
+		return eHiveUnknown;
+	}
+	if (rc != ERROR_SUCCESS || type != REG_SZ || !bytes || bytes > sizeof(backing) ||
+		bytes % sizeof(WCHAR) || !backing[0])
+		return eHiveUnknown;
+
+	QString actual = QString::fromWCharArray(backing, bytes / sizeof(WCHAR));
+	while (actual.endsWith(QChar(0)))
+		actual.chop(1);
+	if (actual.contains(QChar(0)))
+		return eHiveUnknown;
+
+	// A relaunch can mount the hive between the driver and registry reads.
+	// Discard inconsistent observations instead of reporting an untracked hive.
+	QString confirmedRoot;
+	if (!readSnapshot(confirmedRoot) || flags != initialFlags || cookie != initialCookie ||
+		confirmedRoot.compare(nativeRoot, Qt::CaseInsensitive) != 0)
+		return eHiveUnknown;
+	if (flags & BOX_HIVE_BUSY)
+		return eHiveBusy;
+	auto queryOwners = [&](QVariantMap& owners, bool mounted) {
+		IMBOX_MOUNT_HIVE_OWNERS_REQ request = {};
+		auto& req = request.target;
+		req.h.length = mounted ? sizeof(request) : sizeof(req);
+		req.h.msgid = MSGID_IMBOX_HIVE_OWNERS;
+		memcpy(req.boxname, name, sizeof(name));
+		memcpy(req.reg_root, keyRoot, sizeof(keyRoot));
+		nativeRoot.toWCharArray(req.file_root);
+		if (mounted)
+			actual.toWCharArray(request.mounted);
+
+		FILETIME snapshot;
+		GetSystemTimeAsFileTime(&snapshot);
+		SScoped<IMBOX_HIVE_OWNERS_RPL> reply;
+		if (CallServer(&req.h, &reply) && reply && reply.Size() == sizeof(*reply) &&
+			reply->h.length == sizeof(*reply) && reply->h.status == 0 && reply->count <= _countof(reply->pids)) {
+			for (ULONG i = 0; i < reply->count; ++i) {
+				if (reply->pids[i])
+					NtIo_AddProcessOwner(owners, reply->pids[i], snapshot);
+			}
+		}
+	};
+	const QString expected = nativeRoot + "\\RegHive";
+	if (actual.compare(expected, Qt::CaseInsensitive) != 0) {
+		if (paths) {
+			paths->mounted = actual;
+			paths->expected = expected;
+		}
+		// OTHER alone does not identify the mount or carry its activity state.
+		// Never populate an ordinary retry or untracked target from an alias.
+		if (flags != BOX_HIVE_OTHER || !actual.startsWith("\\Device\\ImDisk", Qt::CaseInsensitive) ||
+			!isRunning() || QThread::currentThread() == this || actual.size() >= _countof(fileRoot))
+			return eHiveDifferentPath;
+		const auto box = GetBoxByName(boxName);
+		if (!box || !box->IsEnabled())
+			return eHiveDifferentPath;
+		const bool ram = box->GetBool("UseRamDisk", false, true, true);
+		if (!ram && !box->GetBool("UseFileImage", false, true, true))
+			return eHiveDifferentPath;
+
+		args->func_code = API_QUERY_BOX_HIVE_MOUNT;
+		auto readMount = [&]() {
+			file.Length = (USHORT)(actual.toWCharArray(fileRoot) * sizeof(WCHAR));
+			QString root;
+			return readSnapshot(root) && root.compare(nativeRoot, Qt::CaseInsensitive) == 0 &&
+				(flags & BOX_HIVE_TRACKED) && !(flags & (BOX_HIVE_OTHER | BOX_HIVE_BUSY));
+		};
+		if (!readMount())
+			return eHiveDifferentPath;
+		const ULONG mountFlags = flags;
+		auto info = QueryImBoxInfo(regRoot);
+		if (info.IsError())
+			return eHiveDifferentPath;
+		const QString disk = info.GetValue().value("DiskRoot").toString();
+		const QString target = disk + "\\" + (ram ? boxName : QStringLiteral("Sandbox"));
+		if (disk.isEmpty() || actual.compare(target + "\\RegHive", Qt::CaseInsensitive) ||
+			!HiveJunctionMatches(QDir::toNativeSeparators(expectedFileRoot), target))
+			return eHiveDifferentPath;
+
+		QVariantMap mountedOwners;
+		if (registryOwners)
+			queryOwners(mountedOwners, true);
+
+		// Recheck Windows' backing path and the driver record after the mount lookup.
+		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\hivelist",
+				0, KEY_QUERY_VALUE, &list) != ERROR_SUCCESS)
+			return eHiveUnknown;
+		WCHAR confirmedBacking[2048];
+		DWORD confirmedBytes = sizeof(confirmedBacking);
+		rc = RegQueryValueExW(list, keyRoot, NULL, &type, (BYTE*)confirmedBacking, &confirmedBytes);
+		RegCloseKey(list);
+		if (rc != ERROR_SUCCESS || type != REG_SZ || confirmedBytes != bytes ||
+			memcmp(backing, confirmedBacking, bytes) || !readMount() || flags != mountFlags)
+			return eHiveUnknown;
+		if (registryOwners && !mountedOwners.isEmpty() && HiveJunctionMatches(QDir::toNativeSeparators(expectedFileRoot), target))
+			*registryOwners = mountedOwners;
+		if (flags & BOX_HIVE_ACTIVE)
+			return eHiveActive;
+		return (flags & BOX_HIVE_STOPPED) ? eHiveRecoveryStopped : eHiveTracked;
+	}
+	if (registryOwners && !(flags & BOX_HIVE_OTHER) && isRunning() && QThread::currentThread() != this)
+		queryOwners(*registryOwners, false);
+	if (flags & BOX_HIVE_ACTIVE)
+		return eHiveActive;
+	if (flags & BOX_HIVE_STOPPED) {
+		if (retry && cookie && flags == (BOX_HIVE_TRACKED | BOX_HIVE_STOPPED)) {
+			retry->boxName = boxName;
+			retry->regRoot = regRoot;
+			retry->fileRoot = expectedFileRoot;
+			retry->nativeRoot = nativeRoot;
+			retry->cookie = cookie;
+		}
+		return eHiveRecoveryStopped;
+	}
+	if (flags & BOX_HIVE_TRACKED) {
+		if (delayMs && flags == BOX_HIVE_TRACKED)
+			*delayMs = delay;
+		return eHiveTracked;
+	}
+	if (!flags && retry && (!registryOwners || registryOwners->isEmpty())) {
+		args->func_code = API_QUERY_UNTRACKED_HIVE;
+		QString checkedRoot;
+		if (readSnapshot(checkedRoot) && !flags && checkedRoot == nativeRoot) {
+			retry->boxName = boxName;
+			retry->regRoot = regRoot;
+			retry->fileRoot = expectedFileRoot;
+			retry->nativeRoot = nativeRoot;
+		}
+		else if (probe) {
+			if (snapshotStatus == STATUS_ACCESS_DENIED)
+				*probe = eProbeRestricted;
+			else if (snapshotStatus == STATUS_DEVICE_BUSY)
+				*probe = eProbeBusy;
+		}
+		return eHiveUntracked;
+	}
+	return (flags & BOX_HIVE_OTHER) ? eHiveUnknown : eHiveUntracked;
+}
+
+quint64 CSbieAPI::RequestHiveCollision(const SHiveAction& action) const
+{
+	if (!isRunning() || QThread::currentThread() == this)
+		return 0;
+	IMBOX_COLLISION_HIVE_REQ req = {};
+	auto& target = req.retry.target;
+	if (action.boxName.size() >= _countof(target.boxname) || action.regRoot.size() >= _countof(target.reg_root) ||
+		action.nativeRoot.size() >= _countof(target.file_root) || action.mountedPath.size() >= _countof(req.mounted))
+		return 0;
+	target.h.length = sizeof(req);
+	target.h.msgid = MSGID_IMBOX_COLLISION_HIVE;
+	action.boxName.toWCharArray(target.boxname);
+	action.regRoot.toWCharArray(target.reg_root);
+	action.nativeRoot.toWCharArray(target.file_root);
+	action.mountedPath.toWCharArray(req.mounted);
+	req.retry.cookie_low = (ULONG)action.cookie;
+	req.retry.cookie_high = (ULONG)(action.cookie >> 32);
+	if (action.cookie) {
+		SScoped<MSG_HEADER> reply;
+		return CallServer(&target.h, &reply) && reply && reply.Size() == sizeof(MSG_HEADER) &&
+			reply->length == sizeof(MSG_HEADER) && reply->status == 0 ? action.cookie : 0;
+	}
+	SScoped<IMBOX_COLLISION_HIVE_RPL> reply;
+	if (!CallServer(&target.h, &reply) || !reply || reply.Size() != sizeof(*reply) ||
+		reply->h.length != sizeof(*reply) || reply->h.status != 0)
+		return 0;
+	return ((quint64)reply->cookie_high << 32) | reply->cookie_low;
+}
+
+CSbieAPI::EHiveState CSbieAPI::QueryBoxHiveAction(const QString& boxName, const QString& regRoot,
+	const QString& fileRoot, QVariantMap* owners, SHiveAction& action, EHiveProbe* probe, SHivePaths& paths) const
+{
+	action = SHiveAction();
+	const auto state = QueryBoxHiveState(boxName, regRoot, fileRoot, owners, &action, probe, paths);
+	if (state == eHiveDifferentPath || (state == eHiveRecoveryStopped && !paths.mounted.isEmpty())) {
+		SHiveAction candidate;
+		candidate.boxName = boxName;
+		candidate.regRoot = regRoot;
+		candidate.fileRoot = fileRoot;
+		candidate.nativeRoot = paths.expected.left(paths.expected.size() - QStringLiteral("\\RegHive").size());
+		candidate.mountedPath = paths.mounted;
+		candidate.cookie = RequestHiveCollision(candidate);
+		if (candidate.cookie)
+			action = candidate;
+	}
+	return state;
+}
+
+bool CSbieAPI::RetryHiveAction(const SHiveAction& action) const
+{
+	if (action.mountedPath.isEmpty())
+		return RetryBoxHiveUnload(action);
+	SHiveAction current;
+	SHivePaths paths;
+	if (!action.cookie)
+		return false;
+	const auto state = QueryBoxHiveAction(action.boxName, action.regRoot, action.fileRoot,
+		nullptr, current, nullptr, paths);
+	return (state == eHiveDifferentPath || state == eHiveRecoveryStopped) &&
+		current.cookie == action.cookie && current.nativeRoot == action.nativeRoot &&
+		current.mountedPath == action.mountedPath && RequestHiveCollision(current) == action.cookie;
+}
+
+bool CSbieAPI::UnloadUntrackedHive(const SHiveRetry& target) const
+{
+	if (!target.IsUntracked() || !isRunning() || QThread::currentThread() == this)
+		return false;
+	SHiveRetry current;
+	QVariantMap owners;
+	if (QueryBoxHiveState(target.boxName, target.regRoot, target.fileRoot, &owners, &current) != eHiveUntracked ||
+		!current.IsUntracked() || current.nativeRoot != target.nativeRoot)
+		return false;
+
+	IMBOX_HIVE_OWNERS_REQ req = {};
+	if (current.regRoot.size() >= _countof(req.reg_root) ||
+		current.nativeRoot.size() >= _countof(req.file_root))
+		return false;
+	req.h.length = sizeof(req);
+	req.h.msgid = MSGID_IMBOX_UNLOAD_UNTRACKED_HIVE;
+	current.boxName.toWCharArray(req.boxname);
+	current.regRoot.toWCharArray(req.reg_root);
+	current.nativeRoot.toWCharArray(req.file_root);
+	SScoped<MSG_HEADER> reply;
+	return CallServer(&req.h, &reply) && reply && reply.Size() == sizeof(MSG_HEADER) &&
+		reply->length == sizeof(MSG_HEADER) && reply->status == 0;
+}
+
+bool CSbieAPI::RetryBoxHiveUnload(const SHiveRetry& retry) const
+{
+	if (!retry.cookie || !isRunning() || QThread::currentThread() == this)
+		return false;
+	SHiveRetry current;
+	if (QueryBoxHiveState(retry.boxName, retry.regRoot, retry.fileRoot, nullptr, &current) != eHiveRecoveryStopped ||
+		current.cookie != retry.cookie || current.nativeRoot != retry.nativeRoot)
+		return false;
+
+	IMBOX_RETRY_HIVE_REQ req = {};
+	if (current.regRoot.size() >= _countof(req.target.reg_root) ||
+		current.nativeRoot.size() >= _countof(req.target.file_root))
+		return false;
+	req.target.h.length = sizeof(req);
+	req.target.h.msgid = MSGID_IMBOX_RETRY_HIVE;
+	current.boxName.toWCharArray(req.target.boxname);
+	current.regRoot.toWCharArray(req.target.reg_root);
+	current.nativeRoot.toWCharArray(req.target.file_root);
+	req.cookie_low = (ULONG)current.cookie;
+	req.cookie_high = (ULONG)(current.cookie >> 32);
+	SScoped<MSG_HEADER> reply;
+	return CallServer(&req.target.h, &reply) && reply && reply.Size() == sizeof(MSG_HEADER) &&
+		reply->length == sizeof(MSG_HEADER) && reply->status == 0;
+}
+
 SB_STATUS CSbieAPI::UpdateBoxPaths(CSandBox* pSandBox)
 {
 	std::wstring boxName = pSandBox->GetName().toStdWString();
@@ -2734,9 +3153,16 @@ SB_RESULT(QStringList) CSbieAPI::ImBoxEnum()
 
 SB_RESULT(QVariantMap) CSbieAPI::ImBoxQuery(const QString& Root)
 {
+	return QueryImBoxInfo(Root);
+}
+
+SB_RESULT(QVariantMap) CSbieAPI::QueryImBoxInfo(const QString& Root) const
+{
 	std::wstring root = Root.toStdWString();
 
-	IMBOX_QUERY_REQ req;
+	IMBOX_QUERY_REQ req = {};
+	if (root.size() >= _countof(req.reg_root))
+		return SB_ERR(ERROR_INVALID_PARAMETER);
 	req.h.length = sizeof(IMBOX_QUERY_REQ);
 	req.h.msgid = MSGID_IMBOX_QUERY;
 	wcscpy(req.reg_root, root.c_str());
@@ -2752,6 +3178,9 @@ SB_RESULT(QVariantMap) CSbieAPI::ImBoxQuery(const QString& Root)
 
 	QVariantMap Info;
 
+	if (rpl.Size() < sizeof(*rpl) || rpl->h.length != rpl.Size() ||
+		!wmemchr(rpl->disk_root, 0, (rpl.Size() - offsetof(IMBOX_QUERY_RPL, disk_root)) / sizeof(WCHAR)))
+		return SB_ERR(ERROR_INVALID_DATA);
 	Info["DiskSize"] = rpl->disk_size;
 	Info["UsedSize"] = rpl->used_size;
 	Info["DiskRoot"] = QString::fromWCharArray(rpl->disk_root);

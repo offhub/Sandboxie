@@ -8,6 +8,7 @@ typedef long NTSTATUS;
 #include "..\..\..\Sandboxie\common\win32_ntddk.h"
 
 #include "NtIO.h"
+#include <QRegularExpression>
 
 bool NtIo_WaitForFolder(POBJECT_ATTRIBUTES objattrs, int seconds, bool (*cb)(const WCHAR* info, void* param), void* param)
 {
@@ -98,9 +99,119 @@ NTSTATUS NtIo_RemoveJunction(POBJECT_ATTRIBUTES objattrs)
 	return status;
 }
 
-NTSTATUS NtIo_DeleteFolderRecursivelyImpl(POBJECT_ATTRIBUTES objattrs, bool (*cb)(const WCHAR* info, void* param), void* param);
+void NtIo_AddProcessOwner(QVariantMap& owners, DWORD id, const FILETIME& snapshot)
+{
+	const QString pid = QString::number(id);
+	if (owners.contains(pid))
+		return;
 
-NTSTATUS NtIo_DeleteFile(ULONG FileAttributes, OBJECT_ATTRIBUTES* attr, bool (*cb)(const WCHAR* info, void* param), void* param)
+	QString name;
+	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+	if (process) {
+		FILETIME created, exited, kernel, user;
+		WCHAR path[1024];
+		DWORD size = _countof(path);
+		// Do not attach a new process's name to a reused PID.
+		if (GetProcessTimes(process, &created, &exited, &kernel, &user) &&
+			CompareFileTime(&created, &snapshot) <= 0 &&
+			QueryFullProcessImageNameW(process, 0, path, &size))
+			name = QString::fromWCharArray(path, (int)size).section('\\', -1);
+		CloseHandle(process);
+	}
+	owners.insert(pid, name);
+}
+
+static bool NtIo_ReadFileOwners(HANDLE file, QVariantMap& owners, QByteArray& fileId)
+{
+	struct SFileProcessIds {
+		ULONG count;
+		ULONG_PTR ids[256];
+	} result = {};
+
+	BY_HANDLE_FILE_INFORMATION info = {};
+	if (GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+		(info.nFileIndexHigh || info.nFileIndexLow)) {
+		const DWORD identity[] = { info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+			info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime };
+		fileId = QByteArray((const char*)identity, sizeof(identity));
+	}
+	IO_STATUS_BLOCK iosb = {};
+	FILETIME snapshot;
+	GetSystemTimeAsFileTime(&snapshot);
+	NTSTATUS status = NtQueryInformationFile(file, &iosb, &result, sizeof(result), FileProcessIdsUsingFileInformation);
+	if (status != STATUS_SUCCESS || iosb.Information > sizeof(result) ||
+		iosb.Information < offsetof(SFileProcessIds, ids) ||
+		result.count > (iosb.Information - offsetof(SFileProcessIds, ids)) / sizeof(ULONG_PTR))
+		return false;
+
+	for (ULONG i = 0; i < result.count; ++i) {
+		const ULONG_PTR id = result.ids[i];
+		if (!id || id > MAXDWORD || id == GetCurrentProcessId())
+			continue; // Exclude the diagnostic handle itself.
+		NtIo_AddProcessOwner(owners, (DWORD)id, snapshot);
+	}
+	return !fileId.isEmpty();
+}
+
+// Keep the identity and the PID snapshot bound to the same open object.
+static void NtIo_QueryFileOwners(POBJECT_ATTRIBUTES attr, SNtDeleteFailure& failure)
+{
+	HANDLE file;
+	IO_STATUS_BLOCK iosb = {};
+	if (NtCreateFile(&file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, attr, &iosb,
+		NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+		FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, NULL, 0) != STATUS_SUCCESS)
+		return;
+	NtIo_ReadFileOwners(file, failure.owners, failure.fileId);
+	NtClose(file);
+}
+
+bool NtIo_QueryCleanupOwners(const QString& nativeRoot, const QString& relative, QByteArray& fileId, QVariantMap& owners)
+{
+	// Resolve one component at a time from a local volume, never through a junction.
+	static const QRegularExpression volume("^\\\\Device\\\\HarddiskVolume[0-9]+\\\\", QRegularExpression::CaseInsensitiveOption);
+	const auto prefix = volume.match(nativeRoot);
+	if (!prefix.hasMatch() || relative.size() > 2048)
+		return false;
+	QString path = nativeRoot.mid(prefix.capturedLength());
+	if (path.isEmpty())
+		return false;
+	if (!relative.isEmpty())
+		path += "\\" + relative;
+	const auto parts = path.split('\\');
+	HANDLE parent = NULL;
+	for (int i = 0; i < parts.size(); ++i) {
+		const QString part = parts.at(i);
+		if (part.isEmpty() || part == "." || part == ".." || part.contains(':') ||
+			part.contains('/') || part.contains(QChar(0))) {
+			if (parent) NtClose(parent);
+			return false;
+		}
+		SNtObject object((i ? part : prefix.captured() + part).toStdWString(), parent);
+		HANDLE next = NULL;
+		IO_STATUS_BLOCK iosb = {};
+		NTSTATUS status = NtCreateFile(&next, FILE_READ_ATTRIBUTES | SYNCHRONIZE, object.Get(), &iosb,
+			NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+			FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT |
+			(i + 1 < parts.size() ? FILE_DIRECTORY_FILE : 0), NULL, 0);
+		if (parent) NtClose(parent);
+		if (status != STATUS_SUCCESS)
+			return false;
+		BY_HANDLE_FILE_INFORMATION info = {};
+		if (!GetFileInformationByHandle(next, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+			NtClose(next);
+			return false;
+		}
+		parent = next;
+	}
+	const bool ok = NtIo_ReadFileOwners(parent, owners, fileId);
+	NtClose(parent);
+	return ok;
+}
+
+NTSTATUS NtIo_DeleteFolderRecursivelyImpl(POBJECT_ATTRIBUTES objattrs, bool (*cb)(const WCHAR* info, void* param), void* param, SNtDeleteFailure* failure = NULL);
+
+NTSTATUS NtIo_DeleteFile(ULONG FileAttributes, OBJECT_ATTRIBUTES* attr, bool (*cb)(const WCHAR* info, void* param), void* param, SNtDeleteFailure* failure)
 {
 	NTSTATUS status = STATUS_SUCCESS;
 
@@ -110,7 +221,7 @@ NTSTATUS NtIo_DeleteFile(ULONG FileAttributes, OBJECT_ATTRIBUTES* attr, bool (*c
 	if (FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
 		status = NtIo_RemoveJunction(attr);
 	else if (FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-		status = NtIo_DeleteFolderRecursivelyImpl(attr, cb, param);
+		status = NtIo_DeleteFolderRecursivelyImpl(attr, cb, param, failure);
 		
 	if (NT_SUCCESS(status))
 		status = NtDeleteFile(attr);
@@ -118,18 +229,35 @@ NTSTATUS NtIo_DeleteFile(ULONG FileAttributes, OBJECT_ATTRIBUTES* attr, bool (*c
 	if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
 		status = STATUS_SUCCESS; // we wanted it gone and its not here, success
 
+	// Only the deepest failure has no relative components yet.
+	if (failure && failure->queryOwners && failure->relativePath.empty() &&
+		(status == STATUS_SHARING_VIOLATION || status == STATUS_CANNOT_DELETE ||
+		 status == STATUS_ACCESS_DENIED || status == STATUS_USER_MAPPED_FILE))
+		NtIo_QueryFileOwners(attr, *failure);
+
 	return status;
 }
 
 NTSTATUS NtIo_DeleteFile(SNtObject& ntObject, bool (*cb)(const WCHAR* info, void* param), void* param)
 {
+	return NtIo_DeleteFileEx(ntObject, NULL, cb, param);
+}
+
+NTSTATUS NtIo_DeleteFileEx(SNtObject& ntObject, SNtDeleteFailure* failure, bool (*cb)(const WCHAR* info, void* param), void* param)
+{
+	if (failure) {
+		failure->relativePath.clear();
+		failure->owners.clear();
+		failure->fileId.clear();
+	}
+
 	FILE_BASIC_INFORMATION info = { 0 };
 	NtQueryAttributesFile(&ntObject.attr, &info);
 
-	return NtIo_DeleteFile(info.FileAttributes, &ntObject.attr, cb, param);
+	return NtIo_DeleteFile(info.FileAttributes, &ntObject.attr, cb, param, failure);
 }
 
-NTSTATUS NtIo_DeleteFolderRecursivelyImpl(POBJECT_ATTRIBUTES objattrs, bool (*cb)(const WCHAR* info, void* param), void* param)
+NTSTATUS NtIo_DeleteFolderRecursivelyImpl(POBJECT_ATTRIBUTES objattrs, bool (*cb)(const WCHAR* info, void* param), void* param, SNtDeleteFailure* failure)
 {
 	NTSTATUS status = STATUS_SUCCESS;
 	IO_STATUS_BLOCK Iosb;
@@ -178,7 +306,13 @@ NTSTATUS NtIo_DeleteFolderRecursivelyImpl(POBJECT_ATTRIBUTES objattrs, bool (*cb
 
 		SNtObject ntFoundObject(FileName, Handle);
 
-		status = NtIo_DeleteFile(FileAttributes, &ntFoundObject.attr, cb, param);
+		status = NtIo_DeleteFile(FileAttributes, &ntFoundObject.attr, cb, param, failure);
+		// Child names are relative to Handle. Reconstruct only the failing branch.
+		if (failure && !NT_SUCCESS(status) && status != STATUS_CANCELLED) {
+			if (!failure->relativePath.empty())
+				failure->relativePath.insert(0, 1, L'\\');
+			failure->relativePath.insert(0, FileName);
+		}
 	}
 
 	NtClose(Handle);

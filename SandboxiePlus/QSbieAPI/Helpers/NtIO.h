@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../qsbieapi_global.h"
+#include <QVariant>
 
 struct QSBIEAPI_EXPORT SNtObject
 {
@@ -32,6 +33,20 @@ QSBIEAPI_EXPORT NTSTATUS NtIo_RemoveProblematicAttributes(POBJECT_ATTRIBUTES obj
 QSBIEAPI_EXPORT NTSTATUS NtIo_RemoveJunction(POBJECT_ATTRIBUTES objattrs);
 
 QSBIEAPI_EXPORT NTSTATUS NtIo_DeleteFile(SNtObject& ntObject, bool (*cb)(const WCHAR* info, void* param) = NULL, void* param = NULL);
+
+void NtIo_AddProcessOwner(QVariantMap& owners, DWORD id, const FILETIME& snapshot);
+
+struct SNtDeleteFailure
+{
+	std::wstring relativePath;
+	bool queryOwners = false;
+	QByteArray fileId;
+	QVariantMap owners;
+};
+
+bool NtIo_QueryCleanupOwners(const QString& nativeRoot, const QString& relative, QByteArray& fileId, QVariantMap& owners);
+
+NTSTATUS NtIo_DeleteFileEx(SNtObject& ntObject, SNtDeleteFailure* failure, bool (*cb)(const WCHAR* info, void* param), void* param);
 QSBIEAPI_EXPORT NTSTATUS NtIo_DeleteFolderRecursively(POBJECT_ATTRIBUTES objattrs, bool (*cb)(const WCHAR* info, void* param) = NULL, void* param = NULL);
 
 QSBIEAPI_EXPORT NTSTATUS NtIo_RenameFile(POBJECT_ATTRIBUTES src_objattrs, POBJECT_ATTRIBUTES dest_objattrs, const WCHAR* DestName);

@@ -82,6 +82,42 @@ public:
 	virtual SB_STATUS		SetProcessExemption(quint32 process_id, quint32 action_id, bool NewState);
 	virtual bool			GetProcessExemption(quint32 process_id, quint32 action_id);
 
+	// Diagnostic snapshot only, never authorization to unload a hive.
+	enum EHiveState {
+		eHiveUnknown, eHiveTracked, eHiveActive, eHiveBusy, eHiveRecoveryStopped,
+		eHiveUntracked, eHiveDifferentPath, eHiveNotMounted
+	};
+	EHiveState QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot) const;
+	EHiveState QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot, QVariantMap* registryOwners) const;
+	struct SHiveRetry {
+		QString boxName, regRoot, fileRoot, nativeRoot;
+		quint64 cookie = 0;
+		// Tracked retries always carry a claim cookie. An untracked
+		// target is populated only after a successful eligibility probe.
+		bool IsUntracked() const { return !cookie && !boxName.isEmpty(); }
+	};
+	EHiveState QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot, QVariantMap* registryOwners, SHiveRetry* retry) const;
+	enum EHiveProbe { eProbeUnknown, eProbeRestricted, eProbeBusy };
+	EHiveState QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot, QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe) const;
+	struct SHivePaths { QString mounted; QString expected; };
+	EHiveState QueryBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot, QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe, SHivePaths& paths) const;
+	struct SHiveAction : SHiveRetry {
+		QString mountedPath; // Only for verified tracked collisions.
+	};
+	EHiveState QueryBoxHiveAction(const QString& boxName, const QString& regRoot, const QString& fileRoot,
+		QVariantMap* owners, SHiveAction& action, EHiveProbe* probe, SHivePaths& paths) const;
+	bool RetryHiveAction(const SHiveAction& action) const;
+	EHiveState QueryBoxHiveProgress(const QString& boxName, const QString& regRoot, const QString& fileRoot, int& delayMs) const;
+private:
+	SB_RESULT(QVariantMap) QueryImBoxInfo(const QString& root) const;
+	quint64 RequestHiveCollision(const SHiveAction& action) const;
+	EHiveState ReadBoxHiveState(const QString& boxName, const QString& regRoot, const QString& fileRoot,
+		QVariantMap* registryOwners, SHiveRetry* retry, EHiveProbe* probe, int* delayMs, SHivePaths* paths = nullptr) const;
+public:
+	bool QueryCleanupFileOwners(const CSandBoxPtr& box, const QString& relative, QByteArray& fileId, QVariantMap& owners) const;
+	bool RetryBoxHiveUnload(const SHiveRetry& retry) const;
+	bool UnloadUntrackedHive(const SHiveRetry& target) const;
+
 	// Value-only path inputs for workers; capture on the box/API owning thread.
 	struct SBoxPathContext
 	{
