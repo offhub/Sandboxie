@@ -530,6 +530,8 @@ BOOLEAN File_IsBlockedNetParam(const WCHAR *BoxName);
 void File_GetSetDeviceMap(WCHAR *DeviceMap96);
 
 void File_NotifyRecover(HANDLE FileHandle, void* CloseParams);
+ULONGLONG File_HistoryWriterId(HANDLE Process, HANDLE Handle);
+void File_HistoryForgetWriter(HANDLE Handle, ULONGLONG WatchId);
 
 //---------------------------------------------------------------------------
 // Functions (key)

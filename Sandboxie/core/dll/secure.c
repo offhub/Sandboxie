@@ -794,6 +794,9 @@ _FX NTSTATUS Secure_NtDuplicateObject(
 {
     NTSTATUS status;
     HANDLE OtherProcessHandle;
+    ULONGLONG watch_id = (Options & DUPLICATE_CLOSE_SOURCE)
+        ? File_HistoryWriterId(SourceProcessHandle, SourceHandle) : 0;
+    BOOLEAN source_closed = FALSE;
 
     //
     // a process may get a read-only handle to a process outside the sandbox
@@ -835,10 +838,10 @@ _FX NTSTATUS Secure_NtDuplicateObject(
     //
 
     if (TargetProcessHandle == NULL) {
-            
         status = __sys_NtDuplicateObject(
             SourceProcessHandle, SourceHandle, TargetProcessHandle, TargetHandle,
             DesiredAccess, HandleAttributes, Options);
+        source_closed = NT_SUCCESS(status);
 
     } else {
         
@@ -856,9 +859,9 @@ _FX NTSTATUS Secure_NtDuplicateObject(
             // to just close the source handle
             //
 
-            __sys_NtDuplicateObject(
+            source_closed = NT_SUCCESS(__sys_NtDuplicateObject(
                 SourceProcessHandle, SourceHandle, NULL, 0,
-                DesiredAccess, HandleAttributes, DUPLICATE_CLOSE_SOURCE);
+                DesiredAccess, HandleAttributes, DUPLICATE_CLOSE_SOURCE));
         }
 
         if (SourceProcessHandle == NtCurrentProcess()) {
@@ -956,9 +959,12 @@ _FX NTSTATUS Secure_NtDuplicateObject(
                         src, tgt);
                 }
             }
+            source_closed = NT_SUCCESS(status);
         }
     }
 
+    if (watch_id && source_closed)
+        File_HistoryForgetWriter(SourceHandle, watch_id);
     return status;
 }
 
