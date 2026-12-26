@@ -254,6 +254,24 @@ typedef struct _THREAD_DATA {
 
     ULONG_PTR       rpc_caller;
 
+    //
+    // dns_filter module: re-entrancy flag for GetAddrInfoExW
+    //
+
+    BOOLEAN         dns_in_getaddrinfoex;
+
+    //
+    // dns_doh module: re-entrancy flag for DoH queries
+    //
+
+    BOOLEAN         dns_in_doh_query;
+
+    //
+    // msquic_filter module: DoQ initialization exclusion flag
+    //
+
+    BOOLEAN         msquic_doq_initializing;
+
     LIST_ELEM       tls_link;
 
 } THREAD_DATA;
@@ -726,6 +744,18 @@ BOOLEAN HNet_Init(HMODULE);
 
 BOOLEAN WSA_Init(HMODULE);
 
+BOOLEAN WSA_IsBindIPLoopback(void);
+BOOLEAN WSA_IsBindIPEnabled(void);
+BOOLEAN WSA_IsBindIPValid(void);
+
+BOOLEAN WSA_ShouldDisableQuicProtocols(void);
+
+BOOLEAN DNSAPI_Init(HMODULE);
+
+BOOLEAN WINHTTP_Init(HMODULE);
+
+BOOLEAN MsQuic_Init(HMODULE);
+
 BOOLEAN NSI_Init(HMODULE);
 
 BOOLEAN IpHlp_Init(HMODULE);
@@ -858,13 +888,30 @@ BOOLEAN Config_MatchImageEx(
     const WCHAR* pat_str, ULONG pat_len, const WCHAR* test_str,
     ULONG depth, ULONG image_type);
 
-WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, ULONG* pMode);
+WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, ULONG* pLevel);
+WCHAR* Config_MatchImageAndGetValueTagged(WCHAR* value, const WCHAR* ImageName, ULONG* pLevel);
+
+typedef BOOLEAN (*CONFIG_ENUM_TAGGED_SETTING_PROC)(
+    const WCHAR* value, ULONG level, ULONG index, void* param);
+
+// Enumerates only the requested section. A NULL section selects the current
+// box without implicit GlobalSettings fallback. Value is callback-scoped.
+VOID Config_EnumTaggedSettingsForImageNameExact(
+    const WCHAR* section_name,
+    const WCHAR* setting_name,
+    const WCHAR* image_name,
+    CONFIG_ENUM_TAGGED_SETTING_PROC enum_proc,
+    void* param);
 
 BOOLEAN Config_InitPatternList(const WCHAR* boxname, const WCHAR* setting, LIST* list, BOOLEAN dos);
 
 VOID Config_FreePatternList(LIST* list);
 
 BOOLEAN Config_String2Bool(const WCHAR* value, BOOLEAN defval);
+// Parses an exact y/n action followed by optional semicolon-delimited tags.
+// On success, options points after the separator or at the terminating null.
+BOOLEAN Config_ParseTaggedBool(
+    const WCHAR* value, BOOLEAN* result, const WCHAR** options);
 
 BOOLEAN Config_GetSettingsForImageName_bool(const WCHAR* setting, BOOLEAN defval);
 

@@ -486,6 +486,297 @@ const WCHAR* wcsnchr(const WCHAR* str, size_t max, WCHAR ch)
     return NULL;
 }
 
+static WCHAR* NetFw_TrimIpText(WCHAR* text)
+{
+	WCHAR* end;
+	if (!text)
+		return NULL;
+
+	while (*text == L' ' || *text == L'\t' || *text == L'\r' || *text == L'\n')
+		text++;
+
+	end = text + wcslen(text);
+	while (end > text) {
+		WCHAR ch = end[-1];
+		if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n')
+			break;
+		*--end = L'\0';
+	}
+
+	return text;
+}
+
+static WCHAR* NetFw_FindIpSeparator(WCHAR* text, WCHAR separator)
+{
+	int brackets = 0;
+	WCHAR* ptr;
+	for (ptr = text; ptr && *ptr; ptr++) {
+		if (*ptr == L'[')
+			brackets++;
+		else if (*ptr == L']' && brackets > 0)
+			brackets--;
+		else if (brackets == 0 && *ptr == separator)
+			return ptr;
+	}
+	return NULL;
+}
+
+static BOOLEAN NetFw_IsStrictIpv4Text(const WCHAR* text)
+{
+	int octets = 0;
+	const WCHAR* ptr = text;
+
+	while (*ptr) {
+		int digits = 0;
+		int value = 0;
+		while (*ptr >= L'0' && *ptr <= L'9') {
+			value = (value * 10) + (*ptr - L'0');
+			digits++;
+			if (digits > 3 || value > 255)
+				return FALSE;
+			ptr++;
+		}
+		if (digits == 0)
+			return FALSE;
+		octets++;
+		if (*ptr == L'\0')
+			break;
+		if (*ptr != L'.' || octets >= 4)
+			return FALSE;
+		ptr++;
+	}
+
+	return octets == 4;
+}
+
+static BOOLEAN NetFw_IsStrictIpv6Text(const WCHAR* text)
+{
+	const WCHAR* ptr;
+	BOOLEAN has_colon = FALSE;
+	for (ptr = text; *ptr; ptr++) {
+		WCHAR ch = *ptr;
+		if (ch == L':') {
+			has_colon = TRUE;
+			continue;
+		}
+		if (ch == L'.')
+			continue;
+		if ((ch >= L'0' && ch <= L'9') ||
+			(ch >= L'a' && ch <= L'f') ||
+			(ch >= L'A' && ch <= L'F'))
+			continue;
+		return FALSE;
+	}
+	return has_colon;
+}
+
+BOOLEAN NetFw_ParseIpLiteralN(const WCHAR* text, ULONG text_len, IP_ADDRESS* ip, USHORT* type)
+{
+	WCHAR buffer[128];
+	WCHAR* value;
+	size_t length = text_len;
+	IP_ADDRESS parsed;
+	USHORT af;
+
+	if (!text || text_len == 0)
+		return FALSE;
+	if (length >= ARRAYSIZE(buffer))
+		return FALSE;
+	wmemcpy(buffer, text, length);
+	buffer[length] = L'\0';
+
+	value = NetFw_TrimIpText(buffer);
+	length = wcslen(value);
+	if (length >= 2 && value[0] == L'[' && value[length - 1] == L']') {
+		value[length - 1] = L'\0';
+		value = NetFw_TrimIpText(value + 1);
+		length = wcslen(value);
+	}
+	if (length == 0)
+		return FALSE;
+
+	af = wcschr(value, L':') ? AF_INET6 : AF_INET;
+	if (af == AF_INET) {
+		if (!NetFw_IsStrictIpv4Text(value))
+			return FALSE;
+	} else if (!NetFw_IsStrictIpv6Text(value)) {
+		return FALSE;
+	}
+
+	memset(&parsed, 0, sizeof(parsed));
+	if (_inet_pton(af, value, parsed.Data) != 1)
+		return FALSE;
+
+	if (ip)
+		*ip = parsed;
+	if (type)
+		*type = af;
+	return TRUE;
+}
+
+BOOLEAN NetFw_ParseIpLiteral(const WCHAR* text, IP_ADDRESS* ip, USHORT* type)
+{
+	size_t length;
+	if (!text)
+		return FALSE;
+	length = wcslen(text);
+	if (length > (size_t)(ULONG)-1)
+		return FALSE;
+	return NetFw_ParseIpLiteralN(text, (ULONG)length, ip, type);
+}
+
+static int NetFw_CommonPrefixBits(const UCHAR* first, const UCHAR* second, int bytes)
+{
+	int bits = 0;
+	int index;
+	for (index = 0; index < bytes; index++) {
+		UCHAR diff = (UCHAR)(first[index] ^ second[index]);
+		int bit;
+		if (diff == 0) {
+			bits += 8;
+			continue;
+		}
+		for (bit = 7; bit >= 0; bit--) {
+			if (diff & (1u << bit))
+				return bits;
+			bits++;
+		}
+	}
+	return bits;
+}
+
+BOOLEAN NetFw_ParseIpSpec(const WCHAR* text, IP_MATCH_SPEC* spec)
+{
+	WCHAR buffer[256];
+	WCHAR* value;
+	WCHAR* separator;
+	size_t length;
+	IP_MATCH_SPEC parsed;
+
+	if (!text || !*text || !spec)
+		return FALSE;
+	length = wcslen(text);
+	if (length >= ARRAYSIZE(buffer))
+		return FALSE;
+	wmemcpy(buffer, text, length + 1);
+	value = NetFw_TrimIpText(buffer);
+	if (!*value)
+		return FALSE;
+	memset(&parsed, 0, sizeof(parsed));
+
+	separator = NetFw_FindIpSeparator(value, L'-');
+	if (separator) {
+		WCHAR* range_end;
+		const UCHAR* first;
+		const UCHAR* last;
+		int bytes;
+
+		*separator = L'\0';
+		range_end = NetFw_TrimIpText(separator + 1);
+		value = NetFw_TrimIpText(value);
+		if (!*value || !*range_end ||
+			!NetFw_ParseIpLiteral(value, &parsed.Begin, &parsed.Type))
+			return FALSE;
+		{
+			USHORT end_type = 0;
+			if (!NetFw_ParseIpLiteral(range_end, &parsed.End, &end_type) || end_type != parsed.Type)
+				return FALSE;
+		}
+
+		bytes = parsed.Type == AF_INET ? 4 : 16;
+		first = parsed.Type == AF_INET ? &parsed.Begin.Data[12] : parsed.Begin.Data;
+		last = parsed.Type == AF_INET ? &parsed.End.Data[12] : parsed.End.Data;
+		if (memcmp(first, last, bytes) > 0) {
+			IP_ADDRESS swap = parsed.Begin;
+			parsed.Begin = parsed.End;
+			parsed.End = swap;
+			first = parsed.Type == AF_INET ? &parsed.Begin.Data[12] : parsed.Begin.Data;
+			last = parsed.Type == AF_INET ? &parsed.End.Data[12] : parsed.End.Data;
+		}
+		parsed.PrefixLen = (UCHAR)NetFw_CommonPrefixBits(first, last, bytes);
+		parsed.IsRange = TRUE;
+		*spec = parsed;
+		return TRUE;
+	}
+
+	separator = NetFw_FindIpSeparator(value, L'/');
+	if (separator) {
+		WCHAR* prefix_text;
+		ULONG prefix = 0;
+		WCHAR* ptr;
+		*separator = L'\0';
+		prefix_text = NetFw_TrimIpText(separator + 1);
+		value = NetFw_TrimIpText(value);
+		if (!*value || !*prefix_text)
+			return FALSE;
+		for (ptr = prefix_text; *ptr; ptr++) {
+			if (*ptr < L'0' || *ptr > L'9')
+				return FALSE;
+			prefix = (prefix * 10) + (*ptr - L'0');
+			if (prefix > 128)
+				return FALSE;
+		}
+		if (!NetFw_ParseIpLiteral(value, &parsed.Begin, &parsed.Type))
+			return FALSE;
+		if ((parsed.Type == AF_INET && prefix > 32) ||
+			(parsed.Type == AF_INET6 && prefix > 128))
+			return FALSE;
+		parsed.PrefixLen = (UCHAR)prefix;
+	} else {
+		if (!NetFw_ParseIpLiteral(value, &parsed.Begin, &parsed.Type))
+			return FALSE;
+		parsed.PrefixLen = parsed.Type == AF_INET ? 32 : 128;
+	}
+
+	*spec = parsed;
+	return TRUE;
+}
+
+BOOLEAN NetFw_MatchIpSpec(const IP_MATCH_SPEC* spec, const IP_ADDRESS* ip, USHORT type)
+{
+	const UCHAR* value;
+	const UCHAR* begin;
+	const UCHAR* end;
+	int bytes;
+	int full_bytes;
+	int remaining_bits;
+
+	if (!spec || !ip || spec->Type != type)
+		return FALSE;
+	bytes = type == AF_INET ? 4 : type == AF_INET6 ? 16 : 0;
+	if (bytes == 0 || spec->PrefixLen > bytes * 8)
+		return FALSE;
+	value = type == AF_INET ? &ip->Data[12] : ip->Data;
+	begin = type == AF_INET ? &spec->Begin.Data[12] : spec->Begin.Data;
+	end = type == AF_INET ? &spec->End.Data[12] : spec->End.Data;
+
+	if (spec->IsRange)
+		return memcmp(value, begin, bytes) >= 0 && memcmp(value, end, bytes) <= 0;
+
+	full_bytes = spec->PrefixLen / 8;
+	remaining_bits = spec->PrefixLen % 8;
+	if (full_bytes > 0 && memcmp(value, begin, full_bytes) != 0)
+		return FALSE;
+	if (remaining_bits > 0) {
+		UCHAR mask = (UCHAR)(0xFF << (8 - remaining_bits));
+		if ((value[full_bytes] & mask) != (begin[full_bytes] & mask))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+BOOLEAN NetFw_IsIpv4MappedAddress(const IP_ADDRESS* ip)
+{
+	int index;
+	if (!ip)
+		return FALSE;
+	for (index = 0; index < 10; index++) {
+		if (ip->Data[index] != 0)
+			return FALSE;
+	}
+	return ip->Data[10] == 0xFF && ip->Data[11] == 0xFF;
+}
+
 int _inet_pton(int af, const wchar_t* src, void* dst);
 
 int _inet_xton(const WCHAR* src, ULONG src_len, IP_ADDRESS *dst, USHORT *type)
@@ -495,9 +786,19 @@ int _inet_xton(const WCHAR* src, ULONG src_len, IP_ADDRESS *dst, USHORT *type)
 	wmemcpy(tmp, src, src_len);
 	tmp[src_len] = L'\0';
 	
+	// Strip IPv6 bracket notation: "[::1]" -> "::1"
+	// Common in URLs and some configuration strings.
+	if (tmp[0] == L'[') {
+		size_t len = wcslen(tmp);
+		if (len >= 2 && tmp[len - 1] == L']') {
+			memmove(tmp, tmp + 1, (len - 2) * sizeof(WCHAR));
+			tmp[len - 2] = L'\0';
+		}
+	}
+	
 	USHORT af = wcschr(tmp, L':') != NULL ? AF_INET6 : AF_INET;
-	//dst->Type = af
-    int ret = _inet_pton(af, tmp, dst->Data);
+	int ret = _inet_pton(af, tmp, dst->Data);
+	
 	if (type) *type = af;
     return ret;
 }
@@ -745,14 +1046,12 @@ int _inet_pton(int af, const wchar_t *src, void *dst) // ip is always in network
 	if (af == AF_INET) {
 		struct in_addr temp;
 		int ret = _inet_aton(src, &temp);
-		// IPv4-mapped IPv6 addresses, eg. ::FFFF:192.168.0.1
 		ULONG* Data32 = (ULONG*)dst;
-        Data32[0] = 0;
-        Data32[1] = 0;
-        Data32[2] = 0xFFFF0000;
+		Data32[0] = 0;
+		Data32[1] = 0;
+		Data32[2] = 0xFFFF0000;
 		Data32[3] = temp.S_un.S_addr;
 		return ret;
-		//return _inet_aton(src, dst);
 	}
 
 	if(af != AF_INET6){
@@ -764,20 +1063,38 @@ int _inet_pton(int af, const wchar_t *src, void *dst) // ip is always in network
 	memset(to, 0, 16);
 
 	p = src;
-	for(i = 0; i < 16 && ipcharok(*p); i+=2){
+	for(i = 0; i < 16 && *p; ){
+		// Handle IPv4-embedded IPv6 tail (e.g., ::ffff:1.2.3.4)
+		// Standard inet_pton allows a dotted-quad only in the last 32 bits.
+		if (wcschr(p, L'.') != NULL) {
+			if (i > 12)
+				return 0;
+			if (_inet_aton(p, (struct in_addr*)&to[i]) != 1)
+				return 0;
+			i += 4;
+			p += wcslen(p);
+			break;
+		}
+
+		if (!ipcharok(*p))
+			break;
+
 		op = p;
 		x = wcstoul(p, (wchar_t**)&p, 16);
 
-		if(x != (unsigned short)x || *p != L':' && !delimchar(*p))
+		if(x != (unsigned short)x || (*p != L':' && !delimchar(*p)))
 			return 0;                       /* parse error */
 
+		if (i + 1 >= 16)
+			return 0;
 		to[i] = (unsigned char)(x>>8);
 		to[i+1] = (unsigned char)x;
+		i += 2;
 		if(*p == L':'){
 			if(*++p == L':'){        /* :: is elided zero short(s) */
 				if (ellipsis)
 					return 0;       /* second :: */
-				ellipsis = i+2;
+				ellipsis = i;
 				p++;
 			}
 		} else if (p == op)             /* strtoul made no progress? */
@@ -786,6 +1103,8 @@ int _inet_pton(int af, const wchar_t *src, void *dst) // ip is always in network
 	if (p == src || !delimchar(*p))
 		return 0;                               /* parse error */
 	if(i < 16){
+		if (!ellipsis)
+			return 0; // not enough groups and no '::' elision
 		memmove(&to[ellipsis+16-i], &to[ellipsis], i-ellipsis);
 		memset(&to[ellipsis], 0, 16-i);
 	}

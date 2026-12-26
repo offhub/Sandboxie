@@ -24,6 +24,7 @@
 #include "dll.h"
 #include "common/pool.h"
 #include "common/pattern.h"
+#include "common/str_util.h"
 #include "core/svc/SbieIniWire.h"
 
 //---------------------------------------------------------------------------
@@ -249,12 +250,14 @@ _FX BOOLEAN Config_MatchImageGroup(
 }
 
 
+
 //---------------------------------------------------------------------------
 // Config_MatchImageAndGetValue
 //---------------------------------------------------------------------------
 
 
-_FX WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, ULONG* pLevel)
+static WCHAR* Config_MatchImageAndGetValueInternal(
+    WCHAR* value, const WCHAR* ImageName, ULONG* pLevel, BOOLEAN tagged)
 {
     WCHAR* tmp;
     ULONG len;
@@ -265,6 +268,14 @@ _FX WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, UL
     //
 
     tmp = wcschr(value, L',');
+    if (tagged && tmp) {
+        WCHAR* body = wcschr(value, L'=');
+        WCHAR* semi = wcschr(value, L';');
+        if (!body || (semi && semi < body))
+            body = semi;
+        if (body && tmp > body)
+            tmp = NULL;
+    }
     if (tmp) {
 
         BOOLEAN inv, match;
@@ -316,6 +327,56 @@ _FX WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, UL
 }
 
 
+_FX WCHAR* Config_MatchImageAndGetValue(WCHAR* value, const WCHAR* ImageName, ULONG* pLevel)
+{
+    return Config_MatchImageAndGetValueInternal(value, ImageName, pLevel, FALSE);
+}
+
+
+_FX WCHAR* Config_MatchImageAndGetValueTagged(WCHAR* value, const WCHAR* ImageName, ULONG* pLevel)
+{
+    return Config_MatchImageAndGetValueInternal(value, ImageName, pLevel, TRUE);
+}
+
+
+//---------------------------------------------------------------------------
+// Config_EnumTaggedSettingsForImageNameExact
+//---------------------------------------------------------------------------
+
+
+_FX VOID Config_EnumTaggedSettingsForImageNameExact(
+    const WCHAR* section_name,
+    const WCHAR* setting_name,
+    const WCHAR* image_name,
+    CONFIG_ENUM_TAGGED_SETTING_PROC enum_proc,
+    void* param)
+{
+    WCHAR conf_buf[2048];
+
+    if (!setting_name || !image_name || !enum_proc)
+        return;
+
+    for (ULONG index = 0; ; ++index) {
+        NTSTATUS status = SbieApi_QueryConf(
+            section_name,
+            setting_name,
+            index | CONF_GET_NO_GLOBAL,
+            conf_buf,
+            sizeof(conf_buf) - 16 * sizeof(WCHAR));
+        if (!NT_SUCCESS(status))
+            break;
+
+        ULONG level = (ULONG)-1;
+        WCHAR* value = Config_MatchImageAndGetValueTagged(conf_buf, image_name, &level);
+        if (!value || !value[0])
+            continue;
+
+        if (!enum_proc(value, level, index, param))
+            break;
+    }
+}
+
+
 //---------------------------------------------------------------------------
 // Config_String2Bool
 //---------------------------------------------------------------------------
@@ -328,6 +389,40 @@ BOOLEAN Config_String2Bool(const WCHAR* value, BOOLEAN defval)
     if (*value == L'n' || *value == L'N')
         return FALSE;
     return defval;
+}
+
+
+//---------------------------------------------------------------------------
+// Config_ParseTaggedBool
+//---------------------------------------------------------------------------
+
+
+BOOLEAN Config_ParseTaggedBool(
+    const WCHAR* value, BOOLEAN* result, const WCHAR** options)
+{
+    const WCHAR* action = NULL;
+    ULONG action_len = 0;
+    const WCHAR* tag_list;
+
+    if (result)
+        *result = FALSE;
+    if (options)
+        *options = NULL;
+    if (!value || !result)
+        return FALSE;
+
+    tag_list = SbieDll_GetTagValue(value, NULL, &action, &action_len, L';');
+    if (!action || action_len != 1)
+        return FALSE;
+
+    if (action[0] == L'y' || action[0] == L'Y')
+        *result = TRUE;
+    else if (action[0] != L'n' && action[0] != L'N')
+        return FALSE;
+
+    if (options)
+        *options = tag_list;
+    return TRUE;
 }
 
 
