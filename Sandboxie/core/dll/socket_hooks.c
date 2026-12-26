@@ -653,12 +653,13 @@ _FX int Socket_BuildDnsResponse(
 
 static BOOLEAN Socket_HasFakeResponse(SOCKET s);
 
+#define SOCKET_NO_RESPONSE (-2)
+#define SOCKET_MSG_PEEK 0x2
+#define SOCKET_MSG_TRUNC 0x0100
+
 static int Socket_GetFakeResponse(
-    SOCKET   s,
-    char     *buf,
-    int      len,
-    void     *from,
-    int      *fromlen);
+    SOCKET s, LPWSABUF_REAL buffers, DWORD count, DWORD flags,
+    void* from, int* fromlen);
 
 //---------------------------------------------------------------------------
 // Pending Query Tracking (for logging passthrough response IPs)
@@ -2982,7 +2983,7 @@ _FX int Socket_ProcessWSASendTo(
 // Exported wrapper for fake DNS response injection - called from net.c
 // Returns fake DNS responses if available
 //
-// Returns: 0 = no fake response, >0 = bytes returned
+// Returns: 0 = no fake response, >0 = bytes returned, SOCKET_ERROR = receive error
 //---------------------------------------------------------------------------
 
 _FX int Socket_ProcessWSARecvFrom(
@@ -2997,10 +2998,12 @@ _FX int Socket_ProcessWSARecvFrom(
         return 0;
     
     LPWSABUF_REAL buffers = (lpBuffers && dwBufferCount > 0) ? (LPWSABUF_REAL)lpBuffers : NULL;
-    if (!buffers || buffers[0].len == 0)
+    if (!buffers)
         return 0;
     
-    int received = Socket_GetFakeResponse(s, buffers[0].buf, buffers[0].len, lpFrom, lpFromlen);
+    int received = Socket_GetFakeResponse(s, buffers, dwBufferCount, lpFlags ? *lpFlags : 0, lpFrom, lpFromlen);
+    if (received == SOCKET_ERROR)
+        return SOCKET_ERROR;
     if (received > 0) {
         if (lpNumberOfBytesRecvd) *lpNumberOfBytesRecvd = received;
         if (lpFlags) *lpFlags = 0;
@@ -3967,92 +3970,74 @@ _FX BOOLEAN Socket_HasFakeResponse(SOCKET s)
 // For TCP: 
 //   - If first recv() requests 2 bytes: Return length prefix, then payload in subsequent calls
 //   - If first recv() requests large buffer: Skip length prefix, return payload only (nslookup without -vc)
-// For UDP: Returns only DNS payload
+// UDP consumes one datagram per read. A peek never changes the queue.
+// SOCKET_NO_RESPONSE permits native fallback. SOCKET_ERROR must reach the caller.
 //---------------------------------------------------------------------------
 
 _FX int Socket_GetFakeResponse(
-    SOCKET   s,
-    char     *buf,
-    int      len,
-    void     *from,
-    int      *fromlen)
+    SOCKET s, LPWSABUF_REAL buffers, DWORD count, DWORD flags,
+    void* from, int* fromlen)
 {
     SOCKET_RESPONSE_QUEUE* queue = Socket_GetResponseQueue(s, FALSE);
-    if (!queue) return -1;
-    
-    int bytes_copied = -1;
+    if (!queue)
+        return SOCKET_NO_RESPONSE;
 
+    int bytes_copied = SOCKET_NO_RESPONSE;
+    int error = 0;
     EnterCriticalSection(&queue->lock);
-
-    FAKE_RESPONSE* cur = queue->head;  // FIFO: always process head
-    
+    FAKE_RESPONSE* cur = queue->head;
     if (cur) {
-        // On first recv() for TCP, determine if we should skip length prefix
-        if (cur->is_tcp && cur->consumed == 0) {
-            if (len == 2) {
-                // App is explicitly reading 2 bytes - it expects length prefix
-                cur->skip_length_prefix = FALSE;
-            } else if (len >= cur->response_len) {
-                // App is reading with large buffer - skip length prefix (nslookup without -vc)
-                cur->skip_length_prefix = TRUE;
-                cur->total_len = cur->response_len;  // Adjust total length to skip prefix
-                
-                if (DNS_DebugFlag) {
-                    WCHAR msg[256];
-                    Sbie_snwprintf(msg, 256, L"TCP DNS: Large recv(%d), skipping length prefix, returning raw DNS payload",
-                        len);
-                    SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
-                }
+        // Bound the aggregate capacity by the frame size.
+        int capacity = 0;
+        for (DWORD i = 0; i < count && capacity < cur->total_len; ++i) {
+            if (buffers[i].len && !buffers[i].buf) {
+                error = WSAEFAULT;
+                goto finish;
+            }
+            ULONG room = (ULONG)(cur->total_len - capacity);
+            capacity += (int)(buffers[i].len < room ? buffers[i].len : room);
+        }
+        if (from && (!fromlen || *fromlen < cur->from_addr_len)) {
+            error = WSAEFAULT;
+            goto finish;
+        }
+
+        // Preserve the large-read TCP convention without committing it on peek.
+        BOOLEAN skip = cur->is_tcp && !cur->consumed && capacity != 2 && capacity >= cur->response_len;
+        int prefix = cur->is_tcp && !skip ? 2 : 0;
+        int total = prefix + cur->response_len;
+        int offset = cur->consumed;
+        for (DWORD i = 0; i < count && offset < total; ++i) {
+            ULONG room = (ULONG)(total - offset);
+            int len = (int)(buffers[i].len < room ? buffers[i].len : room);
+            if (!len)
+                continue;
+            char* dest = buffers[i].buf;
+            if (offset < prefix) {
+                int part = len < prefix - offset ? len : prefix - offset;
+                memcpy(dest, cur->length_prefix + offset, part);
+                dest += part;
+                offset += part;
+                len -= part;
+            }
+            if (len) {
+                memcpy(dest, cur->response + (offset - prefix), len);
+                offset += len;
             }
         }
-        
-        // Calculate remaining bytes in this response
-        int remaining = cur->total_len - cur->consumed;
-        
-        if (remaining > 0) {
-            // Copy min(requested, remaining) bytes from current offset
-            int copy_len = (remaining < len) ? remaining : len;
-            
-            // Determine source buffer based on current offset and skip_length_prefix flag
-            if (cur->is_tcp && !cur->skip_length_prefix && cur->consumed < 2) {
-                // Still reading from length prefix
-                int prefix_remaining = 2 - cur->consumed;
-                int from_prefix = (copy_len < prefix_remaining) ? copy_len : prefix_remaining;
-                
-                // Copy from length prefix
-                memcpy(buf, cur->length_prefix + cur->consumed, from_prefix);
-                
-                // If we need more data and length prefix is exhausted, continue with payload
-                if (copy_len > from_prefix) {
-                    int from_payload = copy_len - from_prefix;
-                    memcpy(buf + from_prefix, cur->response, from_payload);
-                }
-            } else {
-                // Reading from DNS payload
-                int payload_offset;
-                if (cur->is_tcp && !cur->skip_length_prefix) {
-                    payload_offset = cur->consumed - 2;  // Already consumed length prefix
-                } else {
-                    payload_offset = cur->consumed;  // No length prefix or skipped
-                }
-                memcpy(buf, cur->response + payload_offset, copy_len);
-            }
-            
-            bytes_copied = copy_len;
-            
-            // Advance consumed offset
-            cur->consumed += copy_len;
-            
-            // Copy source address if requested (for UDP, or TCP if app asks for it)
-            // Now properly supports IPv6 using stored from_addr_len
-            if (from && fromlen) {
-                int addr_copy_len = (*fromlen < cur->from_addr_len) ? *fromlen : cur->from_addr_len;
-                memcpy(from, &cur->from_addr, addr_copy_len);
-                *fromlen = cur->from_addr_len;
-            }
-            
-            // If fully consumed, remove from head (FIFO dequeue)
-            if (cur->consumed >= cur->total_len) {
+        bytes_copied = offset - cur->consumed;
+        if (from) {
+            memcpy(from, &cur->from_addr, cur->from_addr_len);
+            *fromlen = cur->from_addr_len;
+        }
+        if (!cur->is_tcp && offset < total)
+            error = WSAEMSGSIZE;
+
+        if (!(flags & SOCKET_MSG_PEEK)) {
+            cur->consumed = offset;
+            cur->skip_length_prefix = skip;
+            cur->total_len = total;
+            if (!cur->is_tcp || offset == total) {
                 queue->head = cur->next;
                 if (!queue->head) {
                     queue->tail = NULL;  // Queue now empty
@@ -4069,7 +4054,7 @@ _FX int Socket_GetFakeResponse(
                     } else {
                         prefix_info = L"with length prefix";
                     }
-                    Sbie_snwprintf(msg, 256, L"%s DNS: Fake response fully consumed (%d bytes total, %s), socket=%p removed",
+                    Sbie_snwprintf(msg, 256, L"%s DNS: Fake response dequeued (%d bytes total, %s), socket=%p",
                         cur->is_tcp ? L"TCP" : L"UDP", cur->total_len, prefix_info,
                         (void*)(ULONG_PTR)s);
                     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
@@ -4080,8 +4065,12 @@ _FX int Socket_GetFakeResponse(
         }
     }
 
+finish:
     LeaveCriticalSection(&queue->lock);
-
+    if (error) {
+        SetLastError(error);
+        return SOCKET_ERROR;
+    }
     return bytes_copied;
 }
 
@@ -4171,8 +4160,15 @@ _FX int Socket_recv(
     // Check for pending fake response
     if (hasFake) {
         // Return data from fake response (handles fragmentation automatically)
-        int result = Socket_GetFakeResponse(s, buf, len, NULL, NULL);
-        if (result > 0) {
+        if (len < 0) {
+            SetLastError(WSAEFAULT);
+            return SOCKET_ERROR;
+        }
+        WSABUF_REAL buffer = { (ULONG)len, buf };
+        int result = Socket_GetFakeResponse(s, &buffer, 1, flags, NULL, NULL);
+        if (result == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (result != SOCKET_NO_RESPONSE) {
             if (DNS_DebugFlag) {
                 const WCHAR* protocol = Socket_IsTcpSocket(s) ? L"TCP" : L"UDP";
                 WCHAR msg[256];
@@ -4233,8 +4229,15 @@ _FX int Socket_recvfrom(
 {
     // Check for pending fake response
     if (Socket_HasFakeResponse(s)) {
-        int result = Socket_GetFakeResponse(s, buf, len, from, fromlen);
-        if (result > 0) {
+        if (len < 0) {
+            SetLastError(WSAEFAULT);
+            return SOCKET_ERROR;
+        }
+        WSABUF_REAL buffer = { (ULONG)len, buf };
+        int result = Socket_GetFakeResponse(s, &buffer, 1, flags, from, fromlen);
+        if (result == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (result != SOCKET_NO_RESPONSE) {
             // Verbose debug logging only
             if (DNS_DebugFlag) {
                 WCHAR msg[256];
@@ -4307,9 +4310,10 @@ _FX int Socket_WSARecv(
 
     // Check for pending fake response on DNS sockets
     if (hasFake && lpBuffers && dwBufferCount > 0) {
-        // Get fake response data into first buffer
-        int result = Socket_GetFakeResponse(s, buffers[0].buf, buffers[0].len, NULL, NULL);
-        if (result > 0) {
+        int result = Socket_GetFakeResponse(s, buffers, dwBufferCount, lpFlags ? *lpFlags : 0, NULL, NULL);
+        if (result == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (result != SOCKET_NO_RESPONSE) {
             if (lpNumberOfBytesRecvd) {
                 *lpNumberOfBytesRecvd = result;
             }
@@ -4395,18 +4399,15 @@ _FX int Socket_WSARecvFrom(
 
     // Check for pending fake response
     if (hasFake && lpBuffers && dwBufferCount > 0) {
-        // Get fake response data into first buffer
-        int fromlen_val = lpFromlen ? *lpFromlen : 0;
-        int result = Socket_GetFakeResponse(s, buffers[0].buf, buffers[0].len, lpFrom, &fromlen_val);
-        if (result > 0) {
+        int result = Socket_GetFakeResponse(s, buffers, dwBufferCount, lpFlags ? *lpFlags : 0, lpFrom, lpFromlen);
+        if (result == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (result != SOCKET_NO_RESPONSE) {
             if (lpNumberOfBytesRecvd) {
                 *lpNumberOfBytesRecvd = result;
             }
             if (lpFlags) {
                 *lpFlags = 0;  // Clear any pending flags
-            }
-            if (lpFromlen) {
-                *lpFromlen = fromlen_val;
             }
             
             if (DNS_DebugFlag) {
@@ -4432,12 +4433,12 @@ _FX int Socket_WSARecvFrom(
         DWORD pollRetries = 20;  // ~1 second total (50ms per retry)
         while (pollRetries-- > 0) {
             if (Socket_HasFakeResponse(s)) {
-                int fromlen_val = lpFromlen ? *lpFromlen : 0;
-                int result = Socket_GetFakeResponse(s, buffers[0].buf, buffers[0].len, lpFrom, &fromlen_val);
-                if (result > 0) {
+                int result = Socket_GetFakeResponse(s, buffers, dwBufferCount, lpFlags ? *lpFlags : 0, lpFrom, lpFromlen);
+                if (result == SOCKET_ERROR)
+                    return SOCKET_ERROR;
+                if (result != SOCKET_NO_RESPONSE) {
                     if (lpNumberOfBytesRecvd) *lpNumberOfBytesRecvd = result;
                     if (lpFlags) *lpFlags = 0;
-                    if (lpFromlen) *lpFromlen = fromlen_val;
                     
                     if (DNS_DebugFlag) {
                         const WCHAR* protocol = Socket_IsTcpSocket(s) ? L"TCP" : L"UDP";
@@ -4501,65 +4502,56 @@ _FX int Socket_select(
     void           *exceptfds,
     const void     *timeout)
 {
-    // Cast void* parameters to proper types
-    fd_set *readfds_typed = (fd_set*)readfds;
-    fd_set *writefds_typed = (fd_set*)writefds;
-    fd_set *exceptfds_typed = (fd_set*)exceptfds;
-    const struct timeval *timeout_typed = (const struct timeval*)timeout;
-    
-    // If DNS filtering is not enabled, pass through
-    if (!DNS_FilterEnabled || !DNS_RawSocketHooksEnabled || !readfds_typed) {
+    fd_set* reads = (fd_set*)readfds;
+    if (!DNS_FilterEnabled || !DNS_RawSocketHooksEnabled || !reads)
         return __sys_select(nfds, readfds, writefds, exceptfds, timeout);
-    }
 
-    // Check if any of the sockets in readfds have fake responses queued
-    BOOLEAN has_fake = FALSE;
-    
-    // fd_set is a bitmap of sockets - we need to check each one
-    // Note: fd_set structure varies, but we can iterate through sockets
-    for (int i = 0; i < (int)readfds_typed->fd_count; i++) {
-        SOCKET s = readfds_typed->fd_array[i];
-        if (Socket_HasFakeResponse(s)) {
-            has_fake = TRUE;
-            if (DNS_DebugFlag) {
-                const WCHAR* protocol = Socket_IsTcpSocket(s) ? L"TCP" : L"UDP";
-                WCHAR msg[256];
-                Sbie_snwprintf(msg, 256, L"%s DNS: select() found socket=%p with fake response, making it readable",
-                    protocol, (void*)(ULONG_PTR)s);
-                SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
+    // Callers can compile with a larger FD_SETSIZE. Save queued sockets
+    // before native select replaces the input array with the ready subset.
+    SOCKET local[FD_SETSIZE];
+    SOCKET* pending = local;
+    SOCKET* sockets = reads->fd_array;
+    ULONG count = 0;
+    ULONG capacity = reads->fd_count;
+    for (ULONG i = 0; i < capacity; ++i) {
+        if (!Socket_HasFakeResponse(sockets[i]))
+            continue;
+        if (count == FD_SETSIZE) {
+            if (capacity > MAXDWORD / sizeof(SOCKET)) {
+                SetLastError(WSAENOBUFS);
+                return SOCKET_ERROR;
             }
-            break;
+            pending = Dll_AllocTempEx((ULONG)(capacity * sizeof(SOCKET)), TRUE);
+            if (!pending) {
+                SetLastError(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
+            memcpy(pending, local, sizeof(local));
         }
+        pending[count++] = sockets[i];
     }
+    if (!count)
+        return __sys_select(nfds, readfds, writefds, exceptfds, timeout);
 
-    // If we have fake responses, return immediately to unblock the caller
-    if (has_fake) {
-        // Call select with zero timeout to get current state
-        struct timeval zero_timeout = {0, 0};
-        int result = __sys_select(nfds, readfds, writefds, exceptfds, &zero_timeout);
-        
-        // Now add our fake-response sockets to readfds
-        for (int i = 0; i < (int)readfds_typed->fd_count; i++) {
-            SOCKET s = readfds_typed->fd_array[i];
-            if (Socket_HasFakeResponse(s)) {
-                // Socket is already in the set, just ensure it's marked
-                // fd_set operations are done via FD_SET macro, but we already have it in the array
-                if (DNS_DebugFlag) {
-                    const WCHAR* protocol = Socket_IsTcpSocket(s) ? L"TCP" : L"UDP";
-                    WCHAR msg[256];
-                    Sbie_snwprintf(msg, 256, L"%s DNS: select() marking socket=%p as readable (has fake response)",
-                        protocol, (void*)(ULONG_PTR)s);
-                    SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
-                }
+    struct timeval zero_timeout = {0, 0};
+    int result = __sys_select(nfds, readfds, writefds, exceptfds, &zero_timeout);
+    DWORD error = GetLastError();
+    if (result != SOCKET_ERROR) {
+        for (ULONG i = 0; i < count && reads->fd_count < capacity; ++i) {
+            ULONG j = 0;
+            while (j < reads->fd_count && sockets[j] != pending[i])
+                ++j;
+            if (j == reads->fd_count) {
+                sockets[reads->fd_count++] = pending[i];
+                ++result;
             }
         }
-        
-        // Return > 0 to indicate sockets are ready
-        return (result >= 0) ? (result > 0 ? result : 1) : result;
     }
-
-    // No fake responses - call original select
-    return __sys_select(nfds, readfds, writefds, exceptfds, timeout);
+    if (pending != local)
+        Dll_Free(pending);
+    if (result == SOCKET_ERROR)
+        SetLastError(error);
+    return result;
 }
 
 //---------------------------------------------------------------------------
@@ -4586,14 +4578,12 @@ _FX int Socket_WSAPoll(
 
     // Check if any of the sockets have fake responses queued
     BOOLEAN has_fake = FALSE;
-    ULONG fake_count = 0;
     
     for (ULONG i = 0; i < nfds; i++) {
         // Only check sockets waiting for read events
         if ((fdArray[i].events & (POLLIN_COMPAT | POLLRDNORM_COMPAT)) && 
             Socket_HasFakeResponse(fdArray[i].fd)) {
             has_fake = TRUE;
-            fake_count++;
             if (DNS_DebugFlag) {
                 WCHAR msg[256];
                 Sbie_snwprintf(msg, 256, L"DNS: WSAPoll() found socket=%p with fake response, making it readable",
@@ -4607,12 +4597,16 @@ _FX int Socket_WSAPoll(
     if (has_fake) {
         // First, call WSAPoll with zero timeout to get current state of other sockets
         int result = __sys_WSAPoll(fdArray, nfds, 0);
+        if (result == SOCKET_ERROR)
+            return SOCKET_ERROR;
         
         // Now set POLLIN for sockets with fake responses
         for (ULONG i = 0; i < nfds; i++) {
             if ((fdArray[i].events & (POLLIN_COMPAT | POLLRDNORM_COMPAT)) && 
                 Socket_HasFakeResponse(fdArray[i].fd)) {
-                // Mark socket as readable
+                // A descriptor ready for another event counts only once.
+                if (!fdArray[i].revents)
+                    ++result;
                 fdArray[i].revents |= (fdArray[i].events & (POLLIN_COMPAT | POLLRDNORM_COMPAT));
                 if (DNS_DebugFlag) {
                     WCHAR msg[256];
@@ -4623,10 +4617,7 @@ _FX int Socket_WSAPoll(
             }
         }
         
-        // Return the count of ready sockets (at least the ones with fake responses)
-        int ready = (result > 0) ? result : 0;
-        ready += fake_count;
-        return (ready > 0) ? ready : 1;  // At least 1 socket is ready
+        return result;
     }
 
     // No fake responses - call original WSAPoll
@@ -4761,11 +4752,18 @@ _FX INT PASCAL FAR Socket_WSARecvMsg(
 
     // Check for pending fake response
     if (hasFake && lpMsg && lpMsg->lpBuffers && lpMsg->dwBufferCount > 0) {
-        // Get fake response data into first buffer
         int fromlen_val = lpMsg->namelen;
-        int result = Socket_GetFakeResponse(s, buffers[0].buf, buffers[0].len, 
-                                             lpMsg->name, &fromlen_val);
-        if (result > 0) {
+        int result = Socket_GetFakeResponse(s, buffers, lpMsg->dwBufferCount, lpMsg->dwFlags,
+                                            lpMsg->name, &fromlen_val);
+        if (result == SOCKET_ERROR) {
+            if (GetLastError() == WSAEMSGSIZE) {
+                lpMsg->dwFlags = SOCKET_MSG_TRUNC;
+                lpMsg->namelen = fromlen_val;
+                lpMsg->Control.len = 0;
+            }
+            return SOCKET_ERROR;
+        }
+        if (result != SOCKET_NO_RESPONSE) {
             if (lpdwNumberOfBytesRecvd) {
                 *lpdwNumberOfBytesRecvd = result;
             }
