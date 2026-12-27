@@ -17,6 +17,8 @@ public:
 	COptionsWindow(const QSharedPointer<CSbieIni>& pBox, const QString& Name, QWidget *parent = Q_NULLPTR);
 	~COptionsWindow();
 
+	static bool ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error);
+
 	virtual void accept() {}
 	virtual void reject();
 
@@ -525,6 +527,7 @@ protected:
 	void LoadDnsFilter();
 	void AddDnsFilter(const QString& Value, bool disabled = false, const QString& Template = QString());
 	void AddDnsFilter(const QString& Prog, const QString& Domain, const QStringList& IPs = QStringList(), bool disabled = false, const QString& Template = QString());
+	bool ValidateDnsFilters();
 	void SaveDnsFilter();
 
 	void ParseAndAddNetProxy(const QString& Value, bool disabled = false, const QString& Template = QString());

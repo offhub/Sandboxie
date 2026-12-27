@@ -64,6 +64,9 @@ void Pattern_Free(PATTERN *pat);
 
 const WCHAR *Pattern_Source(PATTERN *pat);
 
+// Compiled comparison text, or NULL for a non-literal pattern.
+const WCHAR *Pattern_Literal(PATTERN *pat);
+
 //
 // Pattern_Level:  returns the match level with the process.
 //
@@ -96,6 +99,22 @@ BOOLEAN Pattern_Exact(PATTERN *pat);
 
 BOOLEAN Pattern_Match(PATTERN *pat, const WCHAR *string, int string_len);
 int Pattern_MatchX(PATTERN *pat, const WCHAR *string, int string_len);
+
+//
+// Pattern_CompareMatchPriority:  compare two successful pattern matches.
+// Returns positive if candidate wins, zero for equal priority, or negative
+// if current wins or candidate is not a successful match.
+//
+
+int Pattern_CompareMatchPriority(
+    PATTERN* candidate, int candidate_len, PATTERN* current, int current_len);
+
+//
+// Pattern_MatchList:  match a string without path-specific normalization
+//
+
+int Pattern_MatchList(
+    const WCHAR* string, ULONG string_len, LIST* list, ULONG* plevel, ULONG* pflags, USHORT* pwildc, PATTERN** found);
 
 //
 // Pattern_MatchPathList:  match a specific path

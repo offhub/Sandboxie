@@ -49,6 +49,10 @@
 #endif
 #include <algorithm>
 #include <functional>
+#include <utility>
+
+// QueryConf reserves 16 WCHARs of the 256-character buffer and a terminating NUL.
+static constexpr int DnsFilterMaxLength = 239;
 
 namespace {
 
@@ -100,6 +104,7 @@ struct DnsManagerSource
 	QString key;
 	QString label;
 	bool writable = true;
+	QList<int> assignedTemplates;
 };
 
 struct DnsManagerRule
@@ -1693,31 +1698,19 @@ private:
 			if (error) *error = COptionsWindow::tr("A value is required.");
 			return false;
 		}
-		// QueryConf buffers reserve 16 WCHARs and include the terminating NUL.
+		if (m_setting == "NetworkDnsFilter")
+			return COptionsWindow::ValidateDnsFilter(raw, m_domain->text().trimmed(), SplitLines(m_filterIps->toPlainText()), error);
 		const int maxLength = m_setting == "EncryptedDnsServer" ? 1007
-			: (m_setting == "NetworkDnsFilter" || m_setting == "NetworkDnsFilterType"
-				|| m_setting == "NetworkDnsFilterExclude") ? 239 : 0;
+			: (m_setting == "NetworkDnsFilterType" || m_setting == "NetworkDnsFilterExclude") ? DnsFilterMaxLength : 0;
 		if (maxLength && raw.size() > maxLength) {
 			if (error) *error = COptionsWindow::tr("This setting supports at most %1 characters, including the process selector and tags. Shorten the value before saving.").arg(maxLength);
 			return false;
 		}
-		if (m_setting == "NetworkDnsFilter" || m_setting == "NetworkDnsFilterType"
-			|| m_setting == "NetworkDnsFilterExclude") {
-			const QString domain = m_setting == "NetworkDnsFilterType" ? m_typeDomain->text().trimmed()
-				: (m_setting == "NetworkDnsFilterExclude" ? SelectedComboValue(m_excludePattern) : m_domain->text().trimmed());
-			if (domain.isEmpty() || domain.contains(',') || domain.contains(';') || domain.contains('=')
-				|| (m_setting == "NetworkDnsFilter" && domain.contains(':'))) {
+		if (m_setting == "NetworkDnsFilterType" || m_setting == "NetworkDnsFilterExclude") {
+			const QString domain = m_setting == "NetworkDnsFilterType" ? m_typeDomain->text().trimmed() : SelectedComboValue(m_excludePattern);
+			if (domain.isEmpty() || domain.contains(',') || domain.contains(';') || domain.contains('=')) {
 				if (error) *error = COptionsWindow::tr("Enter a domain pattern without commas, semicolons, or equals signs.");
 				return false;
-			}
-		}
-		if (m_setting == "NetworkDnsFilter") {
-			foreach (const QString& ip, SplitLines(m_filterIps->toPlainText())) {
-				QHostAddress address;
-				if (!address.setAddress(ip)) {
-					if (error) *error = COptionsWindow::tr("Each redirect entry must be a valid IPv4 or IPv6 address.");
-					return false;
-				}
 			}
 		}
 		if (m_setting == "NetworkDnsFilterType") {
@@ -2007,6 +2000,10 @@ public:
 		m_showDefaults->setChecked(theConf && theConf->GetBool(kDnsManagerShowDefaultsKey, false));
 		m_showDefaults->setToolTip(COptionsWindow::tr("Show values inherited from assigned templates, independently of the Template source filter. Double-click an inherited value to override it at this source."));
 		optionsLayout->addWidget(m_showDefaults);
+		m_warningsOnly = new QCheckBox(COptionsWindow::tr("Warnings only"), this);
+		m_warningsOnly->setToolTip(COptionsWindow::tr("Show enabled DNS rules with warnings. Select a sandbox to check its global and assigned template rules together. Warnings compare matching selectors and patterns and do not prevent saving."));
+		optionsLayout->addWidget(m_warningsOnly);
+		connect(m_warningsOnly, &QCheckBox::toggled, this, [this]() { RefreshTree(); });
 		optionsLayout->addStretch();
 		const bool optionsExpanded = !theConf
 			|| theConf->GetBool(kDnsManagerOptionsExpandedKey, true);
@@ -2469,6 +2466,7 @@ private:
 		const int globalSource = FindSource("global");
 		QVector<DnsManagerRule> defaults;
 		for (int target = 0; target < m_sources.size(); ++target) {
+			m_sources[target].assignedTemplates.clear();
 			if (m_sources[target].key != "global" && !m_sources[target].key.startsWith("box:"))
 				continue;
 			QMap<QString, QString> assignedTemplates;
@@ -2482,6 +2480,7 @@ private:
 				const QString templateName = templateInfo.key.mid(QString("template:").size());
 				if (!assignedTemplates.contains(templateName.toLower()))
 					continue;
+				m_sources[target].assignedTemplates.append(templateSource);
 				for (int settingIndex = 0; settingIndex < kDnsManagerSettings.size(); ++settingIndex) {
 					const QString setting = kDnsManagerSettings[settingIndex];
 					const QStringList active = templateInfo.ini->GetTextList(setting, !templateInfo.writable);
@@ -2825,6 +2824,160 @@ private:
 			m_tree->resizeColumnToContents(column);
 	}
 
+	// Analyze configured rows before display filters. The inherited rows are display
+	// copies, so use their template sources to include unsaved edits exactly once.
+	QMap<int, QStringList> RuleWarnings(int selected) const
+	{
+		struct Filter {
+			int index;
+			QString program;
+			QString pattern;
+			QString action;
+		};
+		auto literalProgram = [](const QString& program) {
+			return !program.isEmpty() && !program.startsWith('!') && !program.startsWith('<')
+				&& !program.contains('*') && !program.contains('?');
+		};
+		QVector<QList<Filter>> filters(m_sources.size());
+		for (int i = 0; i < m_rules.size(); ++i) {
+			const DnsManagerRule& rule = m_rules[i];
+			if (!rule.enabled || rule.inherited || rule.overrideBackup || m_sources[rule.source].key.startsWith("builtin:")
+				|| (rule.setting != "NetworkDnsFilter" && rule.setting != "NetworkDnsFilterExclude"
+					&& rule.setting != "NetworkDnsFilterType"))
+				continue;
+			QString program, value;
+			DnsManagerSplitProcess(rule.value, program, value);
+			if (program == "*") program.clear();
+			const bool base = rule.setting == "NetworkDnsFilter";
+			const int split = value.indexOf(base ? ':' : ';');
+			const QString pattern = (split < 0 ? value : value.left(split)).trimmed().toLower();
+			if (pattern.isEmpty()) continue;
+			QString action = split < 0 ? QString() : value.mid(split + 1).trimmed().toLower();
+			if (rule.setting == "NetworkDnsFilterExclude") {
+				action = DnsManagerGetTag(action.split(';'), "Resolve");
+				if (action.isEmpty()) action = "sys";
+			}
+			else if (rule.setting == "NetworkDnsFilterType") {
+				QStringList types;
+				foreach (const QString& tag, action.split(';', Qt::SkipEmptyParts)) {
+					if (!tag.trimmed().startsWith("type=")) continue;
+					QString type = tag.section('=', 1).trimmed();
+					const bool negated = type.startsWith('!');
+					if (negated) type.remove(0, 1);
+					if (DnsManagerValidType(type))
+						types.append((negated ? "!" : "") + DnsManagerCanonicalType(type));
+				}
+				if (types.isEmpty()) continue;
+				types.removeDuplicates();
+				types.sort();
+				action = types.join(';');
+			}
+			else if (!action.isEmpty()) {
+				QStringList addresses;
+				foreach (const QString& entry, action.split(';', Qt::SkipEmptyParts)) {
+					QHostAddress address;
+					if (address.setAddress(DnsManagerNormalizeIpLiteral(entry)))
+						addresses.append(address.toString());
+					else addresses.append(entry);
+				}
+				action = addresses.join(';');
+			}
+			filters[rule.source].append(Filter{ i, program.toLower(), pattern, action });
+		}
+
+		QMap<int, QStringList> warnings;
+		const int global = FindSource("global");
+		for (int target = 0; target < m_sources.size(); ++target) {
+			if (selected >= 0 && selected != target) continue;
+			if (selected < 0 && filters[target].isEmpty()) continue;
+			const bool box = m_sources[target].key.startsWith("box:");
+			QList<int> sources = m_sources[target].assignedTemplates;
+			if (box && global >= 0) sources.append(global);
+			sources.prepend(target);
+
+			// In All Sources, annotate shared rows only in their own scope.
+			auto warn = [&](int index, const QString& message) {
+				if (selected < 0 && m_rules[index].source != target) return;
+				if (!warnings[index].contains(message)) warnings[index].append(message);
+			};
+			using Selector = QPair<QString, QString>;
+			QMap<QPair<QString, Selector>, QMap<QString, int>> actions;
+			QSet<Selector> exclusions;
+			QSet<QString> basePrograms;
+			QSet<Selector> baseDomains;
+			QSet<QString> allDomains;
+			// Empty keys include selectors or patterns whose overlap is uncertain.
+			auto literalDomain = [](QString pattern) {
+				static const QRegularExpression exact("^[a-z0-9_.-]+$");
+				if (!exact.match(pattern).hasMatch()) return QString();
+				if (pattern.endsWith('.')) pattern.chop(1);
+				return pattern;
+			};
+			for (int source : sources) {
+				for (const Filter& filter : std::as_const(filters[source])) {
+					const DnsManagerRule& rule = m_rules[filter.index];
+					const Selector selector(filter.program, filter.pattern);
+					if (rule.setting == "NetworkDnsFilter") {
+						const QString program = literalProgram(filter.program) ? filter.program : QString();
+						basePrograms.insert(program);
+						const QString domain = literalDomain(filter.pattern);
+						baseDomains.insert({ program, domain });
+						allDomains.insert(domain);
+					}
+					else if (rule.setting == "NetworkDnsFilterExclude")
+						exclusions.insert(selector);
+
+					const auto key = qMakePair(rule.setting, selector);
+					auto& variants = actions[key];
+					if (variants.contains(filter.action)) {
+						const int other = variants.value(filter.action);
+						const QString message = COptionsWindow::tr("Duplicate rule. The same program, pattern and action also appear in %1.");
+						warn(filter.index, message.arg(m_sources[m_rules[other].source].label));
+						warn(other, message.arg(m_sources[source].label));
+					}
+					else variants.insert(filter.action, filter.index);
+				}
+			}
+
+			for (int source : sources) {
+				if (selected < 0 && source != target) continue;
+				for (const Filter& filter : std::as_const(filters[source])) {
+					const QString& setting = m_rules[filter.index].setting;
+					const auto& variants = actions.constFind({ setting, { filter.program, filter.pattern } }).value();
+					if (variants.size() > 1) {
+						auto other = variants.constBegin();
+						if (other.key() == filter.action) ++other;
+						warn(filter.index, COptionsWindow::tr("Conflicting rule in %1. The same program and pattern have different settings. Only one can take effect.")
+							.arg(m_sources[m_rules[other.value()].source].label));
+					}
+					if (setting != "NetworkDnsFilterExclude"
+						&& (exclusions.contains({ filter.program, filter.pattern }) || exclusions.contains({ QString(), filter.pattern })))
+						warn(filter.index, COptionsWindow::tr("An exclusion for this pattern can bypass filtering before this rule is applied."));
+					if (literalProgram(filter.program) && actions.contains({ setting, { QString(), filter.pattern } }))
+						warn(filter.index, COptionsWindow::tr("This program-specific rule takes priority over the all-programs rule for the same pattern."));
+					if (!box || setting == "NetworkDnsFilter") continue;
+					const QString& program = filter.program;
+					const bool literal = literalProgram(program);
+					if (basePrograms.isEmpty() || (literal && !basePrograms.contains(QString()) && !basePrograms.contains(program))) {
+						warn(filter.index, setting == "NetworkDnsFilterType"
+							? COptionsWindow::tr("No enabled NetworkDnsFilter applies to this program. The record type rule needs a base filter.")
+							: COptionsWindow::tr("No enabled NetworkDnsFilter applies to this program. The exclusion may still affect resolver selection."));
+					}
+					else if (setting == "NetworkDnsFilterType") {
+						const QString domain = literalDomain(filter.pattern);
+						const bool possible = literal
+							? baseDomains.contains({ program, domain }) || baseDomains.contains({ program, QString() })
+								|| baseDomains.contains({ QString(), domain }) || baseDomains.contains({ QString(), QString() })
+							: allDomains.contains(domain) || allDomains.contains(QString());
+						if (!domain.isEmpty() && !possible)
+							warn(filter.index, COptionsWindow::tr("No enabled NetworkDnsFilter covers this domain for the selected programs."));
+					}
+				}
+			}
+		}
+		return warnings;
+	}
+
 	void RefreshTree()
 	{
 		m_loading = true;
@@ -2838,6 +2991,8 @@ private:
 			UpdateButtons();
 			return;
 		}
+		const auto warnings = RuleWarnings(sourceFilter);
+		const QIcon warningIcon = CSandMan::GetIcon("Warning");
 		const QString category = m_categoryFilter->currentData().toString();
 		const QString search = m_search->text().trimmed();
 		const bool includeGlobalForSelectedBox = sourceFilter >= 0
@@ -2882,6 +3037,8 @@ private:
 				++readOnlyRules;
 			if (!rule.enabled)
 				++disabledRules;
+			const QString warning = warnings.value(ruleIndex).join("\n");
+			if (m_warningsOnly->isChecked() && warning.isEmpty()) continue;
 			if (!m_showDisabled->isChecked() && !rule.enabled) continue;
 			if (!category.isEmpty() && DnsManagerCategory(rule.setting) != category) continue;
 			if (!m_showReadOnly->isChecked()
@@ -2894,7 +3051,7 @@ private:
 			QString match, details, mode, modeToolTip;
 			DescribeRule(rule, program, value, match, details, mode, modeToolTip);
 			const QString searchable = rule.setting + " " + program + " " + match + " "
-				+ details + " " + mode + " " + source.label + " " + rule.inheritedFrom + " " + source.ini->GetName();
+				+ details + " " + mode + " " + warning + " " + source.label + " " + rule.inheritedFrom + " " + source.ini->GetName();
 			if (!search.isEmpty() && !searchable.contains(search, Qt::CaseInsensitive)) continue;
 
 			QTreeWidgetItem* item = new CDnsManagerTreeItem(m_tree);
@@ -2927,6 +3084,11 @@ private:
 				? COptionsWindow::tr("This toggles BlockDNS template membership for this source. It is separate from FilterRawDns.")
 				: COptionsWindow::tr("Raw value: %1\nStored in: %2%3")
 					.arg(rule.value, rule.setting, rule.enabled ? QString() : "Disabled"));
+			if (!warning.isEmpty()) {
+				item->setIcon(kDnsManagerSettingColumn, warningIcon);
+				item->setToolTip(kDnsManagerSettingColumn, warning + "\n\n" + item->toolTip(kDnsManagerSettingColumn));
+				item->setToolTip(kDnsManagerDetailsColumn, warning);
+			}
 			if (rule.inherited) {
 				const QString explanation = rule.defaultValue
 					? COptionsWindow::tr("Inherited from %1. Double-click to edit this value in the selected source.").arg(rule.inheritedFrom)
@@ -3640,6 +3802,7 @@ private:
 	QCheckBox* m_showTemplates = NULL;
 	QCheckBox* m_showReadOnly = NULL;
 	QCheckBox* m_showDefaults = NULL;
+	QCheckBox* m_warningsOnly = NULL;
 	QTreeWidget* m_tree = NULL;
 	QLabel* m_ruleCount = NULL;
 	QPushButton* m_apply = NULL;
@@ -3651,6 +3814,25 @@ private:
 
 QPointer<CDnsManagerDialog> g_pDnsManagerDialog;
 
+}
+
+bool COptionsWindow::ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error)
+{
+	if (raw.size() > DnsFilterMaxLength) {
+		if (error) *error = tr("This setting supports at most %1 characters, including the process selector and tags. Shorten the value before saving.").arg(DnsFilterMaxLength);
+		return false;
+	}
+	if (domain.trimmed().isEmpty() || domain.contains(',') || domain.contains(';') || domain.contains('=') || domain.contains(':')) {
+		if (error) *error = tr("Enter a domain pattern without commas, semicolons, equals signs, or colons.");
+		return false;
+	}
+	for (const QString& ip : ips) {
+		if (ip.size() >= 128 || !DnsManagerValidIpLiteral(ip)) {
+			if (error) *error = tr("Each redirect entry must be a valid IPv4 or IPv6 address.");
+			return false;
+		}
+	}
+	return true;
 }
 
 void COptionsWindow::OnManageDns()

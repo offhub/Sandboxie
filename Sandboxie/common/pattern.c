@@ -292,6 +292,19 @@ _FX void Pattern_Free(PATTERN *pat)
 
 
 //---------------------------------------------------------------------------
+// Pattern_Literal
+//---------------------------------------------------------------------------
+
+_FX const WCHAR *Pattern_Literal(PATTERN *pat)
+{
+    // Only the fixed string branch of Pattern_MatchX can use literal lookup.
+    if (pat->info.f.star_missing && pat->info.num_cons == 1 && !pat->info.f.have_a_qmark)
+        return pat->cons[0].ptr;
+    return NULL;
+}
+
+
+//---------------------------------------------------------------------------
 // Pattern_Source
 //---------------------------------------------------------------------------
 
@@ -358,6 +371,83 @@ _FX BOOLEAN Pattern_Match(
     if (Pattern_MatchX(pat, string, string_len) != 0)
         return TRUE;
     return FALSE;
+}
+
+
+//---------------------------------------------------------------------------
+// Pattern_CompareMatchPriority
+//---------------------------------------------------------------------------
+
+
+_FX int Pattern_CompareMatchPriority(
+    PATTERN* candidate, int candidate_len, PATTERN* current, int current_len)
+{
+    if (!candidate || candidate_len <= 0)
+        return -1;
+    if (!current || current_len <= 0)
+        return 1;
+
+    ULONG candidate_level = Pattern_Level(candidate);
+    ULONG current_level = Pattern_Level(current);
+    if (candidate_level != current_level)
+        return candidate_level < current_level ? 1 : -1;
+
+    BOOLEAN candidate_exact = Pattern_Exact(candidate);
+    BOOLEAN current_exact = Pattern_Exact(current);
+    if (candidate_exact != current_exact)
+        return candidate_exact ? 1 : -1;
+
+    if (candidate_len != current_len)
+        return candidate_len > current_len ? 1 : -1;
+
+    USHORT candidate_wildc = Pattern_Wildcards(candidate);
+    USHORT current_wildc = Pattern_Wildcards(current);
+    if (candidate_wildc != current_wildc)
+        return candidate_wildc < current_wildc ? 1 : -1;
+
+    return 0;
+}
+
+
+//---------------------------------------------------------------------------
+// Pattern_MatchList
+//---------------------------------------------------------------------------
+
+
+_FX int Pattern_MatchList(
+    const WCHAR* string, ULONG string_len, LIST* list, ULONG* plevel, ULONG* pflags, USHORT* pwildc, PATTERN** found)
+{
+    if (found)
+        *found = NULL;
+    if (!string || string_len == 0 || !list)
+        return 0;
+
+    ULONG max_level = plevel ? *plevel : (ULONG)-1;
+    int best_len = 0;
+    PATTERN* best = NULL;
+
+    PATTERN* pat = (PATTERN*)List_Head(list);
+    while (pat) {
+        ULONG level = Pattern_Level(pat);
+        if (level <= max_level) {
+            int match_len = Pattern_MatchX(pat, string, string_len);
+            if (Pattern_CompareMatchPriority(pat, match_len, best, best_len) > 0) {
+                best = pat;
+                best_len = match_len;
+            }
+        }
+
+        pat = (PATTERN*)List_Next(pat);
+    }
+
+    if (best) {
+        if (plevel) *plevel = Pattern_Level(best);
+        if (pflags) *pflags = Pattern_Exact(best) ? MATCH_FLAG_EXACT : 0;
+        if (pwildc) *pwildc = Pattern_Wildcards(best);
+        if (found) *found = best;
+    }
+
+    return best_len;
 }
 
 

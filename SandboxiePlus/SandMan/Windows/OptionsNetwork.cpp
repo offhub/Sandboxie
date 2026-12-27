@@ -972,6 +972,35 @@ void COptionsWindow::AddDnsFilter(const QString& Prog, const QString& Domain, co
 	ui.treeDns->addTopLevelItem(pItem);
 }
 
+static QString DnsFilterEntry(QTreeWidgetItem* item)
+{
+	const QString program = item->data(0, Qt::UserRole).toString();
+	QString entry = item->text(1);
+	if (!item->text(2).isEmpty())
+		entry.append(":" + item->text(2));
+	if (!program.isEmpty())
+		entry.prepend(program + ",");
+	return entry;
+}
+
+bool COptionsWindow::ValidateDnsFilters()
+{
+	for (int i = 0; i < ui.treeDns->topLevelItemCount(); ++i) {
+		QTreeWidgetItem* item = ui.treeDns->topLevelItem(i);
+		if (item->data(1, Qt::UserRole).toInt() == -1)
+			continue;
+
+		QString error;
+		if (!ValidateDnsFilter(DnsFilterEntry(item), item->text(1), item->text(2).split(';', Qt::SkipEmptyParts), &error)) {
+			ui.treeDns->setCurrentItem(item);
+			ui.treeDns->scrollToItem(item);
+			QMessageBox::warning(this, "Sandboxie-Plus", tr("DNS filter row %1 (%2)\n%3").arg(i + 1).arg(item->text(1), error));
+			return false;
+		}
+	}
+	return true;
+}
+
 void COptionsWindow::SaveDnsFilter()
 {
 	QStringList NetworkDnsFilter;
@@ -983,14 +1012,7 @@ void COptionsWindow::SaveDnsFilter()
 		if (Type == -1)
 			continue; // entry from template
 
-		QString Prog = pItem->data(0, Qt::UserRole).toString();
-		QString Domain = pItem->text(1);
-		QString IPs = pItem->text(2);
-		QString Entry = Domain;
-		if (!IPs.isEmpty())
-			Entry.append(":" + IPs);
-		if (!Prog.isEmpty())
-			Entry.prepend(Prog + ",");
+		const QString Entry = DnsFilterEntry(pItem);
 
 		if (pItem->checkState(0) == Qt::Checked)
 			NetworkDnsFilter.append(Entry);

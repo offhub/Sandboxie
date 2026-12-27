@@ -1343,6 +1343,10 @@ bool COptionsWindow::apply()
 	CloseOptionEdit();
 	CloseCopyEdit();
     CloseNetProxyEdit();
+	if (ui.treeDns->isAncestorOf(QApplication::focusWidget()))
+		ui.buttonBox->setFocus();
+	if (ui.btnEditIni->isEnabled() && m_DnsFilterChanged && IsSbieTarget() && !ValidateDnsFilters())
+		return false;
 	// Commit an active Stop cell editor before checking or saving its value.
 	if (ui.treeStop->isAncestorOf(QApplication::focusWidget()))
 		ui.buttonBox->setFocus();

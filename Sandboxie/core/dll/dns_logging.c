@@ -2465,18 +2465,27 @@ _FX void DNS_LogDebugExclusionGlobalList(ULONG pattern_count)
     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
 }
 
-_FX void DNS_LogDebugExclusionMatch(const WCHAR* domain, const WCHAR* pattern)
+_FX void DNS_LogRuleMatch(const WCHAR* domain, const WCHAR* pattern, ULONG tag, const WCHAR* kind)
 {
-    if (!DNS_DebugFlag || !DNS_TraceFlag)
+    if (!DNS_TraceFlag || !domain || !pattern || DNS_ShouldSuppressLogTagged(domain, tag))
         return;
-    
-    // Suppress duplicate match logs for same domain
-    if (DNS_ShouldSuppressLogTagged(domain, DNS_EXCL_LOG_TAG))
+
+    WCHAR msg[640];
+    Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS rule match: %s, domain='%s', pattern='%s'", kind, domain, pattern);
+    msg[ARRAYSIZE(msg) - 1] = L'\0';
+    SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
+}
+
+_FX void DNS_LogRuleError(const WCHAR* setting, ULONG index, NTSTATUS status)
+{
+    if (!DNS_TraceFlag || status == STATUS_RESOURCE_NAME_NOT_FOUND)
         return;
-    
-    WCHAR msg[512];
-    Sbie_snwprintf(msg, 512, L"    DNS_IsExcluded: MATCH! Domain='%s' matched pattern='%s'",
-        domain, pattern);
+
+    WCHAR msg[192];
+    if (status == STATUS_SUCCESS)
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: invalid redirect address ignored", setting, index + 1);
+    else
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: reading stopped (0x%08X)", setting, index + 1, status);
     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
 }
 

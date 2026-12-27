@@ -598,12 +598,70 @@ BOOLEAN    DNS_MapIpv4ToIpv6 = FALSE;         // DnsMapIpv4ToIpv6 setting (defau
 BOOLEAN    DNS_HasValidCertificate = FALSE;  // Certificate validity for NetworkDnsFilter/FilterRawDns (exported)
 
 
+// One-based slots preserve list order. Bucket zero holds every non-literal.
+// The original list owns the patterns and remains the fallback for small lists.
+typedef struct _DNS_PATTERN_SLOT {
+    PATTERN* pattern;
+    ULONG head;
+    ULONG next;
+} DNS_PATTERN_SLOT;
+
+static DNS_PATTERN_SLOT* DNS_FilterIndex;
+static DNS_PATTERN_SLOT* DNS_TypeFilterIndex;
+
+static DNS_PATTERN_SLOT* DNS_BuildPatternIndex(LIST* list)
+{
+    // Avoid index storage for small lists or lists dominated by wildcards.
+    ULONG count = List_Count(list);
+    if (count < 32 || count >= 0xFFFFFFFFu / sizeof(DNS_PATTERN_SLOT))
+        return NULL;
+
+    ULONG literals = 0;
+    for (PATTERN* pat = List_Head(list); pat; pat = List_Next(pat)) {
+        if (Pattern_Literal(pat))
+            ++literals;
+    }
+    if (literals < count - literals)
+        return NULL;
+
+    ULONG bytes = (ULONG)((count + 1) * sizeof(DNS_PATTERN_SLOT));
+    DNS_PATTERN_SLOT* slots = Pool_Alloc(Dll_Pool, bytes);
+    if (!slots)
+        return NULL;
+    memset(slots, 0, bytes);
+
+    ULONG i = count;
+    for (PATTERN* pat = List_Tail(list); pat; pat = List_Prev(pat), --i) {
+        const WCHAR* literal = Pattern_Literal(pat);
+        ULONG bucket = literal ? 1 + str_map_hash(&literal, sizeof(literal)) % count : 0;
+        slots[i].pattern = pat;
+        slots[i].next = slots[bucket].head;
+        slots[bucket].head = i;
+    }
+    return slots;
+}
+
 #define MAX_DNS_FILTER_EX 32
 typedef struct _DNS_EXCLUSION_LIST {
     WCHAR* image_name; // NULL for global
     LIST   patterns;
+    DNS_PATTERN_SLOT* index;
     ULONG  count;
+    PATTERN* nodot_token;
+    PATTERN* ip_token;
+    PATTERN* pip_token;
+    PATTERN* lrdns_token;
 } DNS_EXCLUSION_LIST;
+
+// One writable copy per lookup, with room for the optional trailing dot and NUL.
+#define DNS_MATCH_NAME_MAX 512
+typedef struct _DNS_EXCLUSION_QUERY {
+    WCHAR lower[DNS_MATCH_NAME_MAX + 2];
+    SIZE_T length;
+    BOOLEAN is_ip;
+} DNS_EXCLUSION_QUERY;
+
+static PATTERN* DNS_FindExclusionToken(const DNS_EXCLUSION_LIST* excl, const WCHAR* token);
 static DNS_EXCLUSION_LIST DNS_ExclusionLists[MAX_DNS_FILTER_EX];
 static ULONG DNS_ExclusionListCount = 0;
 static volatile LONG DNS_ExclusionsInitState = 0; // 0=uninitialized, 1=initializing, 2=initialized
@@ -615,7 +673,8 @@ static void DNS_EnsureDebugOptionsLoaded(void);
 static void DNS_LoadExclusionRules(void);
 static DNS_EXCLUSION_LIST* DNS_GetOrCreateExclusionList(const WCHAR* image_name, size_t img_len);
 static void DNS_ParseExclusionPatterns(DNS_EXCLUSION_LIST* excl, const WCHAR* value, ULONG level);
-static BOOLEAN DNS_ListMatchesDomain(const DNS_EXCLUSION_LIST* excl, const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* pModeOut);
+static BOOLEAN DNS_ListMatchesDomain(const DNS_EXCLUSION_LIST* excl, const WCHAR* domain,
+    DNS_EXCLUSION_QUERY* query, DNS_EXCLUDE_RESOLVE_MODE* pModeOut);
 static PATTERN* DNS_FindPatternInFilterList(const WCHAR* domain);
 static BOOLEAN DNS_DomainMatchesFilter(const WCHAR* domain);
 static BOOLEAN DNS_LoadFilterEntries(void);
@@ -1330,7 +1389,7 @@ static void DNS_FormatEncDnsSourceTag(WCHAR* outTag, size_t outTagCch, const WCH
 
 static void DNS_ParseExclusionPatterns(DNS_EXCLUSION_LIST* excl, const WCHAR* value, ULONG level)
 {
-    if (!excl || !value || !*value || excl->count >= MAX_DNS_FILTER_EX)
+    if (!excl || !value || !*value)
         return;
 
     const WCHAR* pattern_value = NULL;
@@ -1430,8 +1489,10 @@ static void DNS_LoadExclusionRules(void)
     for (ULONG index = 0; ; ++index) {
         WCHAR ex_buf[256];
         NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilterExclude", index, ex_buf, sizeof(ex_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            DNS_LogRuleError(L"NetworkDnsFilterExclude", index, status);
             break;
+        }
 
         ULONG level = (ULONG)-1;
         const WCHAR* value = Config_MatchImageAndGetValueTagged(ex_buf, Dll_ImageName, &level);
@@ -1452,6 +1513,16 @@ static void DNS_LoadExclusionRules(void)
 
         DNS_LogExclusionInit(excl->image_name, value);
         DNS_ParseExclusionPatterns(excl, value, level);
+    }
+
+    // Resolve tokens once before publishing the immutable lists.
+    for (ULONG i = 0; i < DNS_ExclusionListCount; ++i) {
+        DNS_EXCLUSION_LIST* excl = &DNS_ExclusionLists[i];
+        excl->index = DNS_BuildPatternIndex(&excl->patterns);
+        excl->nodot_token = DNS_FindExclusionToken(excl, L"@nodot@");
+        excl->ip_token = DNS_FindExclusionToken(excl, L"@ip@");
+        excl->pip_token = DNS_FindExclusionToken(excl, L"@pip@");
+        excl->lrdns_token = DNS_FindExclusionToken(excl, L"@lrdns@");
     }
 
     if (EncryptedDns_IsEnabled() && !DNS_DefaultExclusionLogged) {
@@ -1484,8 +1555,10 @@ static BOOLEAN DNS_LoadFilterEntries(void)
 
     for (ULONG index = 0; ; ++index) {
         NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilter", index, conf_buf, sizeof(conf_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            DNS_LogRuleError(L"NetworkDnsFilter", index, status);
             break;
+        }
 
         ULONG level = (ULONG)-1;
         const WCHAR* value = Config_MatchImageAndGetValue(conf_buf, Dll_ImageName, &level);
@@ -1525,6 +1598,7 @@ static BOOLEAN DNS_LoadFilterEntries(void)
             List_Init(entries);
 
             BOOLEAN HasV6 = FALSE;
+            BOOLEAN invalid_address = FALSE;
 
             const WCHAR* ip_value = domain_ip;
             ULONG ip_len = wcslen(domain_ip);
@@ -1558,9 +1632,13 @@ static BOOLEAN DNS_LoadFilterEntries(void)
                         Dll_Free(entry);
                     }
                 } else if (entry) {
+                    invalid_address = TRUE;
                     Dll_Free(entry);
                 }
             }
+
+            if (invalid_address)
+                DNS_LogRuleError(L"NetworkDnsFilter", index, STATUS_SUCCESS);
 
             if (!HasV6 && DNS_MapIpv4ToIpv6) {
 
@@ -1694,8 +1772,10 @@ static void DNS_LoadTypeFilterEntries(void)
     for (ULONG index = 0; ; ++index) {
         NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilterType", index,
                                             conf_buf, sizeof(conf_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            DNS_LogRuleError(L"NetworkDnsFilterType", index, status);
             break;
+        }
 
         ULONG level = (ULONG)-1;
         const WCHAR* value = Config_MatchImageAndGetValueTagged(conf_buf, Dll_ImageName, &level);
@@ -1760,6 +1840,12 @@ _FX void DNS_InitFilterRules(void)
 
     List_Init(&DNS_FilterList);
     List_Init(&DNS_TypeFilterList);
+    // Read the trace setting before reporting configuration errors.
+    WCHAR wsTraceOptions[4];
+    if (SbieApi_QueryConf(NULL, L"DnsTrace", 0, wsTraceOptions, sizeof(wsTraceOptions)) == STATUS_SUCCESS && wsTraceOptions[0] != L'\0') {
+        // Respect explicit disable (e.g. DnsTrace=n/0) instead of treating any value as TRUE
+        DNS_TraceFlag = Config_String2Bool(wsTraceOptions, FALSE);
+    }
     BOOLEAN hasFilters = DNS_LoadFilterEntries();
 
     // Check certificate for certificate-gated DNS features.
@@ -1782,6 +1868,8 @@ _FX void DNS_InitFilterRules(void)
     if (hasFilters) {
         DNS_LoadExclusionRules();
         DNS_LoadTypeFilterEntries();
+        DNS_FilterIndex = DNS_BuildPatternIndex(&DNS_FilterList);
+        DNS_TypeFilterIndex = DNS_BuildPatternIndex(&DNS_TypeFilterList);
     }
 
     // Always enable infrastructure when filter rules exist (for logging and potential filtering)
@@ -1797,20 +1885,10 @@ _FX void DNS_InitFilterRules(void)
         }
     }
 
-    // DnsTrace for logging (works regardless of certificate - logging only, no filtering)
-    WCHAR wsTraceOptions[4];
-    if (SbieApi_QueryConf(NULL, L"DnsTrace", 0, wsTraceOptions, sizeof(wsTraceOptions)) == STATUS_SUCCESS && wsTraceOptions[0] != L'\0') {
-        // Respect explicit disable (e.g. DnsTrace=n/0) instead of treating any value as TRUE
-        DNS_TraceFlag = Config_String2Bool(wsTraceOptions, FALSE);
-
-        if (DNS_TraceFlag) {
-            // Initialize infrastructure for logging if not already done
-            // This allows pure logging mode even without certificate or filter rules
-            if (!DNS_FilterEnabled) {
-                DNS_FilterEnabled = TRUE;
-                WSA_EnsureLookupMapInitialized();
-            }
-        }
+    // Trace-only mode works without a certificate or filter rules.
+    if (DNS_TraceFlag && !DNS_FilterEnabled) {
+        DNS_FilterEnabled = TRUE;
+        WSA_EnsureLookupMapInitialized();
     }
 
     // Enable DNS filtering infrastructure when EncryptedDnsServer is configured
@@ -1834,7 +1912,10 @@ static BOOLEAN DNS_IsExcludedEx(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* p
     if (!domain)
         return FALSE;
 
-    if (!DNS_IsValidQueryName(domain))
+    DNS_EXCLUSION_QUERY query;
+    query.length = 0;
+    query.is_ip = DNS_IsIPAddress(domain);
+    if (!query.is_ip && !DNS_IsValidDnsName(domain))
         return FALSE;
 
     // Automatically exclude encrypted DNS server hostname to prevent re-entrancy loops
@@ -1867,7 +1948,7 @@ static BOOLEAN DNS_IsExcludedEx(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* p
 
             DNS_LogDebugExclusionPerImageList(excl->image_name, excl->count);
 
-            if (DNS_ListMatchesDomain(excl, domain, pModeOut))
+            if (DNS_ListMatchesDomain(excl, domain, &query, pModeOut))
                 return TRUE;
         }
     }
@@ -1879,13 +1960,13 @@ static BOOLEAN DNS_IsExcludedEx(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* p
 
         DNS_LogDebugExclusionGlobalList(excl->count);
 
-        if (DNS_ListMatchesDomain(excl, domain, pModeOut))
+        if (DNS_ListMatchesDomain(excl, domain, &query, pModeOut))
             return TRUE;
     }
 
     // Default EncDns behavior: single-label names are treated as sys:@nodot@ unless overridden.
     if (EncryptedDns_IsEnabled() && DNS_IsSingleLabelDomain(domain)) {
-        DNS_LogDebugExclusionMatch(domain, L"@nodot@ (default)");
+        DNS_LogRuleMatch(domain, L"@nodot@ (default)", DNS_EXCL_MATCH_TAG, L"Exclude Resolve=sys");
         if (pModeOut)
             *pModeOut = DNS_EXCLUDE_RESOLVE_SYS;
         return TRUE;
@@ -1893,15 +1974,15 @@ static BOOLEAN DNS_IsExcludedEx(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* p
 
     // Default EncDns behavior: private/local IP literals are treated as sys:@pip@ unless overridden.
     if (EncryptedDns_IsEnabled() && DNS_IsPrivateIpLiteral(domain)) {
-        DNS_LogDebugExclusionMatch(domain, L"@pip@ (default)");
+        DNS_LogRuleMatch(domain, L"@pip@ (default)", DNS_EXCL_MATCH_TAG, L"Exclude Resolve=sys");
         if (pModeOut)
             *pModeOut = DNS_EXCLUDE_RESOLVE_SYS;
         return TRUE;
     }
 
     // Default EncDns behavior: IP literals are treated as sys:@ip@ unless overridden.
-    if (EncryptedDns_IsEnabled() && DNS_IsIPAddress(domain)) {
-        DNS_LogDebugExclusionMatch(domain, L"@ip@ (default)");
+    if (EncryptedDns_IsEnabled() && query.is_ip) {
+        DNS_LogRuleMatch(domain, L"@ip@ (default)", DNS_EXCL_MATCH_TAG, L"Exclude Resolve=sys");
         if (pModeOut)
             *pModeOut = DNS_EXCLUDE_RESOLVE_SYS;
         return TRUE;
@@ -1909,7 +1990,7 @@ static BOOLEAN DNS_IsExcludedEx(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* p
 
     // Default EncDns behavior: local reverse DNS names are treated as sys:@lrdns@ unless overridden.
     if (EncryptedDns_IsEnabled() && DNS_IsLocalReverseDnsName(domain)) {
-        DNS_LogDebugExclusionMatch(domain, L"@lrdns@ (default)");
+        DNS_LogRuleMatch(domain, L"@lrdns@ (default)", DNS_EXCL_MATCH_TAG, L"Exclude Resolve=sys");
         if (pModeOut)
             *pModeOut = DNS_EXCLUDE_RESOLVE_SYS;
         return TRUE;
@@ -1954,8 +2035,51 @@ BOOLEAN DNS_IsExcludedWithMode(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* pM
     return DNS_IsExcludedEx(domain, pModeOut);
 }
 
+static int DNS_MatchCandidates(const WCHAR* name, ULONG length, LIST* list,
+    const DNS_PATTERN_SLOT* slots, BOOLEAN ip_only, PATTERN** found)
+{
+    *found = NULL;
+    if (!length)
+        return 0;
+    if (!slots && !ip_only)
+        return Pattern_MatchList(name, length, list, NULL, NULL, NULL, found);
+
+    int best = 0;
+    ULONG literal = 0, other = 0;
+    PATTERN* linear = NULL;
+    if (slots) {
+        literal = slots[1 + str_map_hash(&name, sizeof(name)) % List_Count(list)].head;
+        other = slots[0].head;
+    } else
+        linear = List_Head(list);
+
+    // Merge by original position so equal-priority matches keep the first rule.
+    while (literal || other || linear) {
+        PATTERN* pat;
+        if (linear) {
+            pat = linear;
+            linear = List_Next(linear);
+        } else if (literal && (!other || literal < other)) {
+            pat = slots[literal].pattern;
+            literal = slots[literal].next;
+        } else {
+            pat = slots[other].pattern;
+            other = slots[other].next;
+        }
+
+        if (ip_only && !DNS_PatternIsExactNonWildcard(pat))
+            continue;
+        int match = Pattern_MatchX(pat, name, length);
+        if (Pattern_CompareMatchPriority(pat, match, *found, best) > 0) {
+            *found = pat;
+            best = match;
+        }
+    }
+    return best;
+}
+
 //---------------------------------------------------------------------------
-// DNS_DomainMatchPatternList
+// DNS_MatchDomain
 //
 // Match a DNS domain against a pattern list, handling FQDN conventions.
 // Unlike Pattern_MatchPathList which adds backslashes for path matching,
@@ -1966,8 +2090,8 @@ BOOLEAN DNS_IsExcludedWithMode(const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* pM
 // Returns: match_len if matched, 0 if not matched
 //---------------------------------------------------------------------------
 
-_FX int WINAPI DNS_DomainMatchPatternList(
-    WCHAR* domain_lwr, SIZE_T domain_len, LIST* pat_list, PATTERN** found_pat)
+static int DNS_MatchDomain(WCHAR* domain_lwr, SIZE_T domain_len, LIST* pat_list,
+    const DNS_PATTERN_SLOT* slots, PATTERN** found_pat)
 {
     if (!domain_lwr || !pat_list || domain_len == 0)
         return 0;
@@ -1990,17 +2114,7 @@ _FX int WINAPI DNS_DomainMatchPatternList(
             ip_len -= 2;
         }
 
-        PATTERN* pat = (PATTERN*)List_Head(pat_list);
-        while (pat) {
-            if (DNS_PatternIsExactNonWildcard(pat)) {
-                int match_len = Pattern_MatchX(pat, ip_string, ip_len);
-                if (Pattern_CompareMatchPriority(pat, match_len, best_found, best_match_len) > 0) {
-                    best_found = pat;
-                    best_match_len = match_len;
-                }
-            }
-            pat = (PATTERN*)List_Next(pat);
-        }
+        best_match_len = DNS_MatchCandidates(ip_string, ip_len, pat_list, slots, TRUE, &best_found);
 
         if (saved_bracket)
             domain_lwr[domain_len - 1] = saved_bracket;
@@ -2008,29 +2122,22 @@ _FX int WINAPI DNS_DomainMatchPatternList(
         BOOLEAN has_trailing_dot = (domain_lwr[domain_len - 1] == L'.');
         ULONG len_without_dot = has_trailing_dot ? (ULONG)domain_len - 1 : (ULONG)domain_len;
         PATTERN* found = NULL;
-        ULONG level = (ULONG)-1;
-        ULONG flags = 0;
-        USHORT wildc = (USHORT)-1;
 
         WCHAR saved = domain_lwr[len_without_dot];
         domain_lwr[len_without_dot] = L'\0';
-        int match_len = Pattern_MatchList(domain_lwr, len_without_dot, pat_list, &level, &flags, &wildc, &found);
+        int match_len = DNS_MatchCandidates(domain_lwr, len_without_dot, pat_list, slots, FALSE, &found);
         domain_lwr[len_without_dot] = saved;
         if (Pattern_CompareMatchPriority(found, match_len, best_found, best_match_len) > 0) {
             best_found = found;
             best_match_len = match_len;
         }
 
-        found = NULL;
-        level = (ULONG)-1;
-        flags = 0;
-        wildc = (USHORT)-1;
         if (!has_trailing_dot) {
             domain_lwr[domain_len] = L'.';
             domain_lwr[domain_len + 1] = L'\0';
         }
-        match_len = Pattern_MatchList(domain_lwr, (ULONG)domain_len + (has_trailing_dot ? 0 : 1),
-                                      pat_list, &level, &flags, &wildc, &found);
+        match_len = DNS_MatchCandidates(domain_lwr, (ULONG)domain_len + (has_trailing_dot ? 0 : 1),
+                                         pat_list, slots, FALSE, &found);
         if (!has_trailing_dot)
             domain_lwr[domain_len] = L'\0';
         if (Pattern_CompareMatchPriority(found, match_len, best_found, best_match_len) > 0) {
@@ -2039,10 +2146,26 @@ _FX int WINAPI DNS_DomainMatchPatternList(
         }
     }
 
+    // A matching pattern alone does not imply interception.
+    if (DNS_TraceFlag && best_found && best_match_len > 0) {
+        if (pat_list == &DNS_FilterList)
+            DNS_LogRuleMatch(domain_lwr, Pattern_Source(best_found), DNS_BASE_MATCH_TAG, L"NetworkDnsFilter");
+        else if (pat_list == &DNS_TypeFilterList)
+            DNS_LogRuleMatch(domain_lwr, Pattern_Source(best_found), DNS_TYPE_MATCH_TAG, L"NetworkDnsFilterType");
+    }
+
     if (found_pat && best_match_len > 0)
         *found_pat = best_found;
 
     return best_match_len;
+}
+
+_FX int WINAPI DNS_DomainMatchPatternList(
+    WCHAR* domain_lwr, SIZE_T domain_len, LIST* pat_list, PATTERN** found_pat)
+{
+    const DNS_PATTERN_SLOT* slots = pat_list == &DNS_FilterList ? DNS_FilterIndex :
+        (pat_list == &DNS_TypeFilterList ? DNS_TypeFilterIndex : NULL);
+    return DNS_MatchDomain(domain_lwr, domain_len, pat_list, slots, found_pat);
 }
 
 //---------------------------------------------------------------------------
@@ -2057,20 +2180,13 @@ _FX int WINAPI DNS_FindDomainPattern(const WCHAR* domain, LIST* pat_list, PATTER
         return 0;
 
     SIZE_T domain_len = wcslen(domain);
-    if (domain_len > 512)
+    if (domain_len > DNS_MATCH_NAME_MAX)
         return 0;
 
-    WCHAR* domain_lwr = (WCHAR*)Dll_AllocTemp((ULONG)((domain_len + 2) * sizeof(WCHAR)));
-    if (!domain_lwr)
-        return 0;
-
-    wmemcpy(domain_lwr, domain, domain_len);
-    domain_lwr[domain_len] = L'\0';
+    WCHAR domain_lwr[DNS_MATCH_NAME_MAX + 2];
+    wmemcpy(domain_lwr, domain, domain_len + 1);
     _wcslwr(domain_lwr);
-
-    int match_result = DNS_DomainMatchPatternList(domain_lwr, domain_len, pat_list, found_pat);
-    Dll_Free(domain_lwr);
-    return match_result;
+    return DNS_DomainMatchPatternList(domain_lwr, domain_len, pat_list, found_pat);
 }
 
 //---------------------------------------------------------------------------
@@ -2115,7 +2231,8 @@ static PATTERN* DNS_FindExclusionToken(const DNS_EXCLUSION_LIST* excl, const WCH
     return best;
 }
 
-static BOOLEAN DNS_ListMatchesDomain(const DNS_EXCLUSION_LIST* excl, const WCHAR* domain, DNS_EXCLUDE_RESOLVE_MODE* pModeOut)
+static BOOLEAN DNS_ListMatchesDomain(const DNS_EXCLUSION_LIST* excl, const WCHAR* domain,
+    DNS_EXCLUSION_QUERY* query, DNS_EXCLUDE_RESOLVE_MODE* pModeOut)
 {
     if (!excl || !domain)
         return FALSE;
@@ -2123,47 +2240,58 @@ static BOOLEAN DNS_ListMatchesDomain(const DNS_EXCLUSION_LIST* excl, const WCHAR
     if (pModeOut)
         *pModeOut = DNS_EXCLUDE_RESOLVE_SYS;
 
-    PATTERN* nodot_token = DNS_FindExclusionToken(excl, L"@nodot@");
-    PATTERN* ip_token = DNS_FindExclusionToken(excl, L"@ip@");
-    PATTERN* pip_token = DNS_FindExclusionToken(excl, L"@pip@");
-    PATTERN* lrdns_token = DNS_FindExclusionToken(excl, L"@lrdns@");
-    BOOLEAN is_ip_literal = DNS_IsIPAddress(domain);
-    BOOLEAN is_private_ip_literal = is_ip_literal ? DNS_IsPrivateIpLiteral(domain) : FALSE;
-    BOOLEAN is_local_reverse = DNS_IsLocalReverseDnsName(domain);
-
+    PATTERN* nodot_token = excl->nodot_token;
+    PATTERN* ip_token = excl->ip_token;
+    PATTERN* pip_token = excl->pip_token;
+    PATTERN* lrdns_token = excl->lrdns_token;
     PATTERN* token_match = NULL;
-    if (is_private_ip_literal && pip_token)
+    if (pip_token && query->is_ip && DNS_IsPrivateIpLiteral(domain))
         token_match = pip_token;
-    else if (is_ip_literal && ip_token)
+    else if (ip_token && query->is_ip)
         token_match = ip_token;
-    else if (is_local_reverse && lrdns_token)
+    else if (lrdns_token && DNS_IsLocalReverseDnsName(domain))
         token_match = lrdns_token;
 
     if (token_match) {
-        DNS_LogDebugExclusionMatch(domain, Pattern_Source(token_match));
+        DNS_EXCLUDE_RESOLVE_MODE mode = DNS_GetExclusionPatternMode(token_match);
+        DNS_LogRuleMatch(domain, Pattern_Source(token_match), DNS_EXCL_MATCH_TAG,
+            mode == DNS_EXCLUDE_RESOLVE_ENC ? L"Exclude Resolve=enc" : L"Exclude Resolve=sys");
         if (pModeOut)
-            *pModeOut = DNS_GetExclusionPatternMode(token_match);
+            *pModeOut = mode;
         return TRUE;
     }
 
     PATTERN* found = NULL;
-    int match_result = DNS_FindDomainPattern(domain, (LIST*)&excl->patterns, &found);
+    if (!query->length) {
+        query->length = wcslen(domain);
+        if (query->length <= DNS_MATCH_NAME_MAX) {
+            wmemcpy(query->lower, domain, query->length + 1);
+            _wcslwr(query->lower);
+        }
+    }
+    int match_result = query->length <= DNS_MATCH_NAME_MAX
+        ? DNS_MatchDomain(query->lower, query->length, (LIST*)&excl->patterns, excl->index, &found)
+        : 0;
 
     if (match_result > 0 && found &&
         _wcsicmp(Pattern_Source(found), L"@nodot@") != 0 &&
         _wcsicmp(Pattern_Source(found), L"@ip@") != 0 &&
         _wcsicmp(Pattern_Source(found), L"@pip@") != 0 &&
         _wcsicmp(Pattern_Source(found), L"@lrdns@") != 0) {
-        DNS_LogDebugExclusionMatch(domain, Pattern_Source(found));
+        DNS_EXCLUDE_RESOLVE_MODE mode = DNS_GetExclusionPatternMode(found);
+        DNS_LogRuleMatch(domain, Pattern_Source(found), DNS_EXCL_MATCH_TAG,
+            mode == DNS_EXCLUDE_RESOLVE_ENC ? L"Exclude Resolve=enc" : L"Exclude Resolve=sys");
         if (pModeOut)
-            *pModeOut = DNS_GetExclusionPatternMode(found);
+            *pModeOut = mode;
         return TRUE;
     }
 
     if (nodot_token && DNS_IsSingleLabelDomain(domain)) {
-        DNS_LogDebugExclusionMatch(domain, L"@nodot@");
+        DNS_EXCLUDE_RESOLVE_MODE mode = DNS_GetExclusionPatternMode(nodot_token);
+        DNS_LogRuleMatch(domain, Pattern_Source(nodot_token), DNS_EXCL_MATCH_TAG,
+            mode == DNS_EXCLUDE_RESOLVE_ENC ? L"Exclude Resolve=enc" : L"Exclude Resolve=sys");
         if (pModeOut)
-            *pModeOut = DNS_GetExclusionPatternMode(nodot_token);
+            *pModeOut = mode;
         return TRUE;
     }
 

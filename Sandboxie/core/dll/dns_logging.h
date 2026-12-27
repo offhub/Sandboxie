@@ -158,6 +158,11 @@ void DNS_LogSimple(const WCHAR* prefix, const WCHAR* domain, WORD wType, const W
 
 // Log DNS domain matched exclusion list
 void DNS_LogExclusion(const WCHAR* domain);
+#define DNS_BASE_MATCH_TAG 0x45534142u /* BASE */
+#define DNS_TYPE_MATCH_TAG 0x45505954u /* TYPE */
+#define DNS_EXCL_MATCH_TAG 0x4843544Du /* MTCH */
+void DNS_LogRuleMatch(const WCHAR* domain, const WCHAR* pattern, ULONG tag, const WCHAR* kind);
+void DNS_LogRuleError(const WCHAR* setting, ULONG index, NTSTATUS status);
 
 // Log DNS request with IP addresses (intercepted)
 // is_encdns: TRUE = EncDns resolution (MONITOR_OPEN), FALSE = filter interception (MONITOR_DENY)
@@ -400,7 +405,7 @@ void DNS_LogDebugCleanupStaleHandle(ULONGLONG age);
 void DNS_LogDebugExclusionCheck(const WCHAR* domain, const WCHAR* image, ULONG count);
 void DNS_LogDebugExclusionPerImageList(const WCHAR* image, ULONG pattern_count);
 void DNS_LogDebugExclusionGlobalList(ULONG pattern_count);
-void DNS_LogDebugExclusionMatch(const WCHAR* domain, const WCHAR* pattern);
+
 void DNS_LogDebugExclusionFromQueryEx(const WCHAR* sourceTag, const WCHAR* domain);
 void DNS_LogDebugDnsApiRecordFree(PVOID pRecordList, INT FreeType, BOOLEAN isSbie);
 void DNS_LogDebugDnsApiRawResultFree(PVOID pQueryResults);
