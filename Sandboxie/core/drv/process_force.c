@@ -357,20 +357,25 @@ _FX BOX *Process_GetForcedStartBox(
 
                 if (Process_CheckMoTW(ImagePath2) || (!(is_start_exe || _wcsicmp(ImageName, L"sandman.exe") == 0) && DocArg && Process_CheckMoTW(DocArg))) {
 
-                    const WCHAR* MoTW_Box = Conf_Get(NULL, L"MarkOfTheWebBox", 0);
-                    if (!MoTW_Box || !*MoTW_Box)
-                        MoTW_Box = L"DefaultBox";
+                    Conf_AdjustUseCount(TRUE);
+                    __try {
+                        const WCHAR* MoTW_Box = Conf_Get(NULL, L"MarkOfTheWebBox", 0);
+                        if (!MoTW_Box || !*MoTW_Box)
+                            MoTW_Box = L"DefaultBox";
 
-                    box = (BOX*)-1; // when box not found cancel process
+                        box = (BOX*)-1; // when box not found cancel process
 
-                    ULONG MoTW_Box_len = (wcslen(MoTW_Box) + 1) * sizeof(WCHAR);
-                    FORCE_BOX* fbox = List_Head(&boxes);
-                    while (fbox) {
-                        if (MoTW_Box_len == fbox->box->name_len && _wcsicmp(MoTW_Box, fbox->box->name) == 0) {
-                            box = fbox->box;
-                            break;
+                        ULONG MoTW_Box_len = (wcslen(MoTW_Box) + 1) * sizeof(WCHAR);
+                        FORCE_BOX* fbox = List_Head(&boxes);
+                        while (fbox) {
+                            if (MoTW_Box_len == fbox->box->name_len && _wcsicmp(MoTW_Box, fbox->box->name) == 0) {
+                                box = fbox->box;
+                                break;
+                            }
+                            fbox = List_Next(fbox);
                         }
-                        fbox = List_Next(fbox);
+                    } __finally {
+                        Conf_AdjustUseCount(FALSE);
                     }
                 }
             }

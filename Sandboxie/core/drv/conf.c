@@ -48,7 +48,7 @@
 // Note: we want to preserve the order of the settings when enumerating
 //          hence we can not replace the list with a hash map entirely
 //          instead we use both, here the hash map is used only for lookups
-//          the keys in the map are only pointers to the name fields in the list entries
+//          section keys borrow names, setting groups own their map keys
 //
 
 typedef struct _CONF_DATA {
@@ -62,6 +62,16 @@ typedef struct _CONF_DATA {
     volatile ULONG use_count;
 
 } CONF_DATA;
+
+
+// Active reload snapshots, protected by Conf_Lock rather than a wrapping counter.
+typedef struct _CONF_VIRTUAL_SNAPSHOT {
+
+    LIST_ELEM list_elem;
+    BOOLEAN valid;
+    BOOLEAN registered;
+
+} CONF_VIRTUAL_SNAPSHOT;
 
 
 typedef struct _CONF_SECTION {
@@ -82,9 +92,19 @@ typedef struct _CONF_SETTING {
     LIST_ELEM list_elem;
     WCHAR *name;
     WCHAR *value;
-    BOOLEAN from_template;
+    // Only direct records own trailing strings. Inherited occurrences pin
+    // that exact record even after its template is replaced or removed.
+    struct _CONF_SETTING* owner;
+    ULONG ref_count;            // Direct record plus its inherited occurrences.
+    ULONG allocation_size;
 
 } CONF_SETTING;
+
+typedef struct _CONF_MERGE_CACHE {
+    const WCHAR* name;
+    struct _CONF_SETTING_GROUP* group;
+} CONF_MERGE_CACHE;
+
 
 
 //---------------------------------------------------------------------------
@@ -92,7 +112,12 @@ typedef struct _CONF_SETTING {
 //---------------------------------------------------------------------------
 
 
+static void Conf_InvalidateVirtualSnapshots(void);
+
 static NTSTATUS Conf_Read(ULONG session_id);
+
+static NTSTATUS Conf_Read_OneAttempt(
+    ULONG session_id, CONF_VIRTUAL_SNAPSHOT *snapshot, BOOLEAN *retry);
 
 static NTSTATUS Conf_Read_Sections(
     STREAM *stream, CONF_DATA *data, int *linenum, BOOLEAN from_template);
@@ -110,7 +135,10 @@ static CONF_SECTION* Conf_Add_Sections(
 
 static CONF_SETTING* Conf_Add_Setting(
     CONF_DATA *data, CONF_SECTION *section, 
-    const WCHAR* setting_name, const WCHAR* value, BOOLEAN insert);
+    const WCHAR* setting_name, const WCHAR* value, BOOLEAN insert, CONF_SETTING* owner,
+    CONF_MERGE_CACHE* cache);
+
+static void Conf_FreeSetting(CONF_SETTING* setting);
 
 static NTSTATUS Conf_Import_AllIncludes(CONF_DATA *data, ULONG session_id);
 
@@ -123,10 +151,6 @@ static NTSTATUS Conf_Merge_AllTemplates(CONF_DATA *data, ULONG session_id);
 static NTSTATUS Conf_Merge_Templates(
     CONF_DATA *data, ULONG session_id, CONF_SECTION* sandbox, 
     CONF_SECTION* section, const WCHAR* name);
-
-static NTSTATUS Conf_Merge_Template(
-    CONF_DATA *data, ULONG session_id,
-    const WCHAR *tmpl_name, CONF_SECTION *section, const WCHAR* name);
 
 static const WCHAR *Conf_Get_Helper(
     const WCHAR *section_name, const WCHAR *setting_name,
@@ -164,6 +188,7 @@ static NTSTATUS Conf_Update(CONF_DATA *data,
 
 static CONF_DATA Conf_Data;
 static PERESOURCE Conf_Lock = NULL;
+static LIST Conf_VirtualSnapshots;
 
 static const WCHAR *Conf_GlobalSettings   = L"GlobalSettings";
 static const WCHAR *Conf_UserSettings_    = L"UserSettings_";
@@ -196,8 +221,8 @@ _FX void Conf_AdjustUseCount(BOOLEAN increase)
     KIRQL irql;
 
     //
-    // the count is changed under the lock, but only the swap in Conf_Read
-    // needs to exclude other users, so take the lock shared here
+    // Serialize with exclusive live updates, reset and configuration swap.
+    // The count itself is updated atomically.
     //
 
     KeRaiseIrql(APC_LEVEL, &irql);
@@ -218,14 +243,55 @@ _FX void Conf_AdjustUseCount(BOOLEAN increase)
 //---------------------------------------------------------------------------
 
 
+_FX void Conf_InvalidateVirtualSnapshots(void)
+{
+    // Caller holds Conf_Lock exclusively, before any live mutation.
+    CONF_VIRTUAL_SNAPSHOT *snapshot = List_Head(&Conf_VirtualSnapshots);
+    while (snapshot) {
+        snapshot->valid = FALSE;
+        snapshot = List_Next(snapshot);
+    }
+}
+
+
 _FX NTSTATUS Conf_Read(ULONG session_id)
+{
+    NTSTATUS status;
+    BOOLEAN retry;
+
+    do {
+        CONF_VIRTUAL_SNAPSHOT snapshot;
+        snapshot.registered = FALSE;
+        retry = FALSE;
+
+        __try {
+            status = Conf_Read_OneAttempt(session_id, &snapshot, &retry);
+        } __finally {
+            if (snapshot.registered) {
+                KIRQL irql;
+                KeRaiseIrql(APC_LEVEL, &irql);
+                ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
+                List_Remove(&Conf_VirtualSnapshots, &snapshot);
+                ExReleaseResourceLite(Conf_Lock);
+                KeLowerIrql(irql);
+            }
+        }
+    } while (retry);
+
+    return status;
+}
+
+
+_FX NTSTATUS Conf_Read_OneAttempt(
+    ULONG session_id, CONF_VIRTUAL_SNAPSHOT *snapshot, BOOLEAN *retry)
 {
     static const WCHAR *path_sandboxie = L"%s\\" SANDBOXIE_INI;
     static const WCHAR *path_templates = L"%s\\Templates.ini";
     static const WCHAR *SystemRoot = L"\\SystemRoot";
     NTSTATUS status;
-    CONF_DATA data;
-    int linenum;
+    CONF_DATA data = { 0 };
+    int linenum = 0;
+    BOOLEAN missing_global = FALSE;
     WCHAR linenum_str[32];
     ULONG path_len;
     WCHAR *path = NULL;
@@ -328,10 +394,16 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
     data.sections_map.func_hash_key = &str_map_hash;
     map_resize(&data.sections_map, 16); // prepare some buckets for better performance
     data.home = path_home;
-    if (path_home == 2)
+    data.path = NULL;
+    if (path_home == 2) {
         data.path = Mem_AllocStringEx(data.pool, path, TRUE);
-    else
-        data.path = NULL;
+        if (!data.path) {
+            if (stream) Stream_Close(stream);
+            Pool_Delete(pool);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    data.encoding = 0;
     data.use_count = 0;
 
     if (stream) {
@@ -345,6 +417,8 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
             status = STATUS_SUCCESS;
     }
 
+    if (stream && NT_SUCCESS(status))
+        missing_global = !Conf_Find_Sections(&data, Conf_GlobalSettings);
     if (stream) Stream_Close(stream);
 
     //
@@ -389,6 +463,9 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
         }
     }
 
+    // The staging pool can be retired by another reload as soon as we publish.
+    Mem_Free(path, path_len);
+
     //
     // merge templates
     //
@@ -403,43 +480,54 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
     //
 
     Conf_AdjustUseCount(TRUE);
+    __try {
+        KIRQL irql;
+        KeRaiseIrql(APC_LEVEL, &irql);
+        ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
+        // The pin prevents mutation before this snapshot is registered.
+        snapshot->valid = TRUE;
+        List_Insert_After(&Conf_VirtualSnapshots, NULL, snapshot);
+        snapshot->registered = TRUE;
+        ExReleaseResourceLite(Conf_Lock);
+        KeLowerIrql(irql);
 
-    if (Conf_Data.pool)  {
-        
-		CONF_SECTION* section = List_Head(&Conf_Data.sections);
-        while (section) {
-            if (section->is_virtual) {
+        if (NT_SUCCESS(status) && Conf_Data.pool) {
 
-                //
-				// check if the new settings contains a section matching an existing virtual section
-				// and fail with STATUS_OBJECT_NAME_EXISTS if it does
-                //
-
-                CONF_SECTION* new_section = map_get(&data.sections_map, section->name);
-                if (new_section) {
-                    status = STATUS_OBJECT_NAME_EXISTS;
+            // Live sections and local settings are prepended to their lists.
+            // Replay oldest first to retain both list order and keyed append order.
+            for (CONF_SECTION* old = List_Tail(&Conf_Data.sections); old; old = List_Prev(old)) {
+                if (!old->is_virtual)
+                    continue;
+                if (Conf_Find_Sections(&data, old->name)) {
+                    status = STATUS_OBJECT_NAME_COLLISION;
                     break;
                 }
-
-                //
-				// add the virtual section to the new settings
-                //
-
-				for (CONF_SETTING* setting = List_Head(&section->settings); setting; setting = List_Next(setting)) {
-
-                    if (setting->from_template)
-                        continue;
-
-					Conf_Update(&data, section->name, setting->name, setting->value, CONF_APPEND_VALUE);
-				}
-
-                Conf_Update(&data, section->name, NULL, NULL, CONF_UPDATE_TEMPLATES);
+                CONF_SECTION* copy = Conf_Add_Sections(&data, old->name, TRUE);
+                if (!copy) {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                    break;
+                }
+                copy->is_virtual = TRUE;
+                for (CONF_SETTING* item = List_Tail(&old->settings); item; item = List_Prev(item)) {
+                    if (!item->owner &&
+                            !Conf_Add_Setting(&data, copy, item->name, item->value, TRUE, NULL, NULL)) {
+                        status = STATUS_INSUFFICIENT_RESOURCES;
+                        break;
+                    }
+                }
+                if (!NT_SUCCESS(status))
+                    break;
             }
-			section = List_Next(section);
-        }
-    }
 
-    Conf_AdjustUseCount(FALSE);
+            // Resolve once, after all virtual definitions have been restored.
+            for (CONF_SECTION* copy = List_Head(&data.sections);
+                    NT_SUCCESS(status) && copy && copy->is_virtual; copy = List_Next(copy)) {
+                status = Conf_Merge_Templates(&data, session_id, copy, copy, copy->name);
+            }
+        }
+    } __finally {
+        Conf_AdjustUseCount(FALSE);
+    }
 
     //
     // if read successfully, replace existing configuration
@@ -454,8 +542,13 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
             KeRaiseIrql(APC_LEVEL, &irql);
             ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
 
-            if (Conf_Data.use_count == 0) {
+            // Validate and publish atomically, including after reader waits.
+            if (! snapshot->valid) {
+                *retry = TRUE;
+                done = TRUE; // discard this entire private stage before retrying
+            } else if (Conf_Data.use_count == 0) {
 
+                Conf_InvalidateVirtualSnapshots();
                 pool = Conf_Data.pool;
                 memcpy(&Conf_Data, &data, sizeof(CONF_DATA));
 
@@ -470,7 +563,9 @@ _FX NTSTATUS Conf_Read(ULONG session_id)
         }
     }
 
-    Mem_Free(path, path_len);
+    if (missing_global && NT_SUCCESS(status) && !*retry)
+        Log_Msg_Session(MSG_1418, NULL, NULL, session_id);
+
     if (pool)
         Pool_Delete(pool);  // may be either data.pool or old Conf_Data.pool
 
@@ -524,8 +619,105 @@ _FX CONF_SECTION* Conf_Find_Sections(CONF_DATA* data, const WCHAR* section_name)
 
 
 //---------------------------------------------------------------------------
-// Conf_Add_Sections
+// Ordered setting index
 //---------------------------------------------------------------------------
+
+
+typedef struct _CONF_SETTING_GROUP {
+    ULONG count;
+    ULONG capacity;
+    ULONG local_count;
+    union {
+        CONF_SETTING* single;
+        CONF_SETTING** entries;
+    };
+} CONF_SETTING_GROUP;
+
+
+// Store the key in the map node so removing the first occurrence cannot
+// invalidate it. Retain the original string hash and comparison semantics.
+_FX unsigned int Conf_SettingHash(const void* key, size_t size)
+{
+    const WCHAR* name = key;
+    return str_map_hash(&name, size);
+}
+
+
+_FX void Conf_InitSettings(CONF_DATA* data, CONF_SECTION* section)
+{
+    List_Init(&section->settings);
+    map_init(&section->settings_map, data->pool);
+    section->settings_map.func_key_size = map_wcssize;
+    section->settings_map.func_match_key = map_wcsimatch;
+    section->settings_map.func_hash_key = Conf_SettingHash;
+}
+
+
+_FX CONF_SETTING* Conf_GroupAt(CONF_SETTING_GROUP* group, ULONG index)
+{
+    return group->capacity ? group->entries[index] : group->single;
+}
+
+
+_FX void Conf_FreeEntries(CONF_SETTING_GROUP* group)
+{
+    if (group->capacity)
+        Mem_Free(group->entries, group->capacity * sizeof(CONF_SETTING*));
+}
+
+
+_FX void Conf_ClearIndex(CONF_SECTION* section)
+{
+    map_iter_t iter = map_iter();
+    while (map_next(&section->settings_map, &iter))
+        Conf_FreeEntries(iter.value);
+    map_clear(&section->settings_map);
+}
+
+
+_FX CONF_SETTING_GROUP* Conf_IndexSetting(CONF_DATA* data, CONF_SECTION* section,
+    CONF_SETTING* setting, const CONF_MERGE_CACHE* cache)
+{
+    HASH_MAP* map = &section->settings_map;
+    // The setting hash preserves case. Only exact names can skip the lookup.
+    BOOLEAN cached = cache && cache->name && wcscmp(cache->name, setting->name) == 0;
+    CONF_SETTING_GROUP* group = cached ? cache->group : map_get(map, setting->name);
+    if (!group) {
+        group = map_insert(map, setting->name, NULL, sizeof(CONF_SETTING_GROUP));
+        if (!group)
+            return NULL;
+        group->single = setting;
+        group->count = 1;
+        group->local_count = setting->owner ? 0 : 1;
+        return group;
+    }
+
+    if (group->count >= group->capacity) {
+        if (group->count > MAXULONG / sizeof(CONF_SETTING*) / 2)
+            return NULL;
+        // Skip the two-slot allocation when moving out of inline storage.
+        ULONG capacity = group->capacity ? group->count * 2 : 4;
+        CONF_SETTING** entries = Mem_Alloc(data->pool, capacity * sizeof(CONF_SETTING*));
+        if (!entries)
+            return NULL;
+        if (group->capacity) {
+            memcpy(entries, group->entries, group->count * sizeof(CONF_SETTING*));
+            Conf_FreeEntries(group);
+        } else
+            entries[0] = group->single;
+        group->entries = entries;
+        group->capacity = capacity;
+    }
+
+    // Local values retain append order ahead of the inherited suffix.
+    ULONG pos = setting->owner ? group->count : group->local_count++;
+    if (pos < group->count)
+        memmove(group->entries + pos + 1, group->entries + pos,
+            (group->count - pos) * sizeof(CONF_SETTING*));
+    group->entries[pos] = setting;
+    ++group->count;
+    return group;
+}
 
 
 _FX CONF_SECTION* Conf_Add_Sections(
@@ -542,22 +734,23 @@ _FX CONF_SECTION* Conf_Add_Sections(
     section->include_path = NULL;
 
     section->name = Mem_AllocString(data->pool, section_name);
-    if (! section->name) 
+    if (!section->name) {
+        Mem_Free(section, sizeof(CONF_SECTION));
         return NULL;
+    }
 
-    List_Init(&section->settings);
-    map_init(&section->settings_map, data->pool);
-    section->settings_map.func_key_size = NULL;
-    section->settings_map.func_match_key = &str_map_match;
-    section->settings_map.func_hash_key = &str_map_hash;
-    map_resize(&section->settings_map, 16); // prepare some buckets for better performance
+    Conf_InitSettings(data, section);
 
-    if(insert) // insert at the top so it is not after the templates
+    if (!map_insert(&data->sections_map, section->name, section, 0)) {
+        map_clear(&section->settings_map);
+        Mem_FreeString(section->name);
+        Mem_Free(section, sizeof(CONF_SECTION));
+        return NULL;
+    }
+    if (insert) // Virtual sections precede installed templates.
         List_Insert_Before(&data->sections, NULL, section);
     else
         List_Insert_After(&data->sections, NULL, section);
-    if(map_insert(&data->sections_map, section->name, section, 0) == NULL) 
-        return NULL;
 
     return section;
 }
@@ -667,29 +860,61 @@ _FX NTSTATUS Conf_Read_Sections(
 
 _FX CONF_SETTING* Conf_Add_Setting(
     CONF_DATA *data, CONF_SECTION *section, 
-    const WCHAR* setting_name, const WCHAR* value, BOOLEAN insert)
+    const WCHAR* setting_name, const WCHAR* value, BOOLEAN insert, CONF_SETTING* owner,
+    CONF_MERGE_CACHE* cache)
 {
     CONF_SETTING* setting;
 
-    setting = Mem_Alloc(data->pool, sizeof(CONF_SETTING));
-    if (! setting) 
+    ULONG bytes = sizeof(CONF_SETTING);
+    SIZE_T name_bytes = 0, value_bytes = 0;
+    if (owner) {
+        // Merge resolves direct sources in this pool. Virtual replay copies
+        // locals from the old generation before resolving any templates.
+        if (owner->owner || !owner->ref_count || owner->ref_count == MAXULONG)
+            return NULL;
+    } else {
+        SIZE_T name_len = wcslen(setting_name);
+        SIZE_T value_len = wcslen(value);
+        // Live updates can exceed the INI line limit. Leave room for both
+        // terminators and the debug guards added by Mem_AllocEx.
+        const SIZE_T max_chars = (MAXULONG - sizeof(CONF_SETTING) - 128) / sizeof(WCHAR) - 2;
+        if (name_len > max_chars || value_len > max_chars - name_len)
+            return NULL;
+
+        name_bytes = (name_len + 1) * sizeof(WCHAR);
+        value_bytes = (value_len + 1) * sizeof(WCHAR);
+        bytes += (ULONG)(name_bytes + value_bytes);
+    }
+    setting = Mem_Alloc(data->pool, bytes);
+    if (!setting)
         return NULL;
 
-    setting->from_template = FALSE;
-
-    setting->name = Mem_AllocString(data->pool, setting_name);
-    if (! setting->name) 
+    setting->allocation_size = bytes;
+    setting->owner = owner;
+    setting->ref_count = owner ? 0 : 1;
+    if (owner) {
+        ++owner->ref_count;
+        setting->name = owner->name;
+        setting->value = owner->value;
+    } else {
+        setting->name = (WCHAR*)(setting + 1);
+        setting->value = (WCHAR*)((UCHAR*)setting->name + name_bytes);
+        memcpy(setting->name, setting_name, name_bytes);
+        memcpy(setting->value, value, value_bytes);
+    }
+    CONF_SETTING_GROUP* group = Conf_IndexSetting(data, section, setting, cache);
+    if (!group) {
+        Conf_FreeSetting(setting);
         return NULL;
-
-    setting->value = Mem_AllocString(data->pool, value);
-    if (! setting->value) return NULL;
-
-    if(insert)
-		List_Insert_Before(&section->settings, NULL, setting);
-	else
+    }
+    if (cache) {
+        cache->name = setting->name;
+        cache->group = group;
+    }
+    if (insert)
+        List_Insert_Before(&section->settings, NULL, setting);
+    else
         List_Insert_After(&section->settings, NULL, setting);
-    if(map_append(&section->settings_map, setting->name, setting, 0) == NULL) 
-        return NULL;
 
     return setting;
 }
@@ -765,7 +990,7 @@ _FX NTSTATUS Conf_Read_Settings(
         // add the new setting
         //
 
-		setting = Conf_Add_Setting(data, section, line, value, FALSE);
+		setting = Conf_Add_Setting(data, section, line, value, FALSE, NULL, NULL);
         if (! setting) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             break;
@@ -950,7 +1175,7 @@ _FX NTSTATUS Conf_Import_Includes(CONF_DATA *data, ULONG session_id, const WCHAR
 
 finish:
 
-    if(path_len)
+    if (path && path_len)
         Mem_Free((WCHAR*)path, path_len);
 
     if(DirectoryHandle)
@@ -1071,7 +1296,8 @@ _FX NTSTATUS Conf_Import_Include(CONF_DATA *data, ULONG session_id, const WCHAR*
 
 		section->include_path =  Mem_AllocString(data->pool, include_path);
 
-        status = Conf_Read_Settings(stream, data, section, line, &linenum);
+        status = section->include_path ? Conf_Read_Settings(stream, data, section, line, &linenum)
+                                       : STATUS_INSUFFICIENT_RESOURCES;
 
         //
         // An include must contain exactly one section, those Conf_Read_Settings must end on STATUS_END_OF_FILE
@@ -1088,7 +1314,7 @@ _FX NTSTATUS Conf_Import_Include(CONF_DATA *data, ULONG session_id, const WCHAR*
 
         if (NT_SUCCESS(status) || status == STATUS_TOO_MANY_SESSIONS) {
             *dot = 0;
-            setting = Conf_Add_Setting(data, section, L"FileRootPath", path, TRUE);
+            setting = Conf_Add_Setting(data, section, L"FileRootPath", path, TRUE, NULL, NULL);
             *dot = L'.';
             if(!setting)
                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1103,13 +1329,13 @@ _FX NTSTATUS Conf_Import_Include(CONF_DATA *data, ULONG session_id, const WCHAR*
             Conf_Drop_Section(data, section);
     }
 
-    Mem_Free(line, line_len);
+    if (line) Mem_Free(line, line_len);
 
     Stream_Close(stream);
 
 finish:
 
-    if(path_len)
+    if (path && path_len)
         Mem_Free((WCHAR*)path, path_len);
 
     if (!NT_SUCCESS(status))
@@ -1132,13 +1358,9 @@ _FX NTSTATUS Conf_Import_AllIncludes(CONF_DATA *data, ULONG session_id)
 	if (!section)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    //
-    // use a keyed iterator to quickly go through all IncludeBox=Xxx settings
-    //
-
-    map_iter_t iter2 = map_key_iter(&section->settings_map, Conf_ImportBox);
-    while (map_next(&section->settings_map, &iter2)) {
-        setting = iter2.value;
+    CONF_SETTING_GROUP* group = map_get(&section->settings_map, Conf_ImportBox);
+    for (ULONG i = 0; group && i < group->count; ++i) {
+        setting = Conf_GroupAt(group, i);
 
         //
 		// import include, don't break on error, continue with next include
@@ -1168,15 +1390,19 @@ _FX NTSTATUS Conf_Merge_AllTemplates(CONF_DATA *data, ULONG session_id)
 {
     NTSTATUS status;
     CONF_SECTION *sandbox;
-    CONF_SETTING *setting;
 
     CONF_SECTION* global = Conf_Get_Section(data, Conf_GlobalSettings);
     if (global) {
         status = Conf_Merge_Templates(data, session_id, global, global, Conf_GlobalSettings);
+        if (!NT_SUCCESS(status))
+            return status;
 
         CONF_SECTION* common = Conf_Get_Section(data, Conf_DefaultTemplates);
-        if (common)
+        if (common) {
             status = Conf_Merge_Templates(data, session_id, global, common, Conf_DefaultTemplates);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
     }
 
     //
@@ -1235,84 +1461,92 @@ _FX NTSTATUS Conf_Merge_AllTemplates(CONF_DATA *data, ULONG session_id)
 //---------------------------------------------------------------------------
 
 
-_FX NTSTATUS Conf_Merge_Templates(
-    CONF_DATA *data, ULONG session_id, CONF_SECTION* sandbox, 
-    CONF_SECTION* section, const WCHAR* name)
+typedef struct _CONF_TEMPLATE_REF {
+    LIST_ELEM list_elem;
+    struct _CONF_TEMPLATE_REF* parent;
+    const WCHAR* name;
+    CONF_SECTION* source;
+} CONF_TEMPLATE_REF;
+
+
+_FX BOOLEAN Conf_QueueTemplate(CONF_DATA* data, LIST* pending,
+    CONF_TEMPLATE_REF* parent, const WCHAR* name)
 {
-    NTSTATUS status = STATUS_SUCCESS;
-    CONF_SETTING *setting;
-
-    //
-    // use a keyed iterator to quickly go through all Template=Xxx settings
-    //
-
-    map_iter_t iter2 = map_key_iter(&section->settings_map, Conf_Template);
-    while (map_next(&section->settings_map, &iter2)) {
-        setting = iter2.value;
-
-        //
-        // merge the template into the sandbox section
-        //
-
-        status = Conf_Merge_Template(
-            data, session_id, setting->value, sandbox, name);
-
-        if (! NT_SUCCESS(status))
-            return status;
-    }
-
-    return status;
+    CONF_TEMPLATE_REF* ref = Mem_Alloc(data->pool, sizeof(CONF_TEMPLATE_REF));
+    if (!ref)
+        return FALSE;
+    ref->parent = parent;
+    ref->name = name;
+    ref->source = NULL;
+    List_Insert_After(pending, NULL, ref);
+    return TRUE;
 }
 
 
-//---------------------------------------------------------------------------
-// Conf_Merge_Template
-//---------------------------------------------------------------------------
-
-
-_FX NTSTATUS Conf_Merge_Template(
-    CONF_DATA *data, ULONG session_id,
-    const WCHAR *tmpl_name, CONF_SECTION *section, const WCHAR* name)
+_FX NTSTATUS Conf_Merge_Templates(
+    CONF_DATA *data, ULONG session_id, CONF_SECTION* sandbox,
+    CONF_SECTION* section, const WCHAR* name)
 {
-    CONF_SECTION *tmpl = NULL;
-
-    WCHAR section_name[130]; // 128 + 2 // max regular section length is 64
-    if (wcslen(tmpl_name) < 119) { // 128 - wcslen(Conf_Template_)
-        wcscpy(section_name, Conf_Template_);
-        wcscat(section_name, tmpl_name);
-        tmpl = Conf_Get_Section(data, section_name);
+    LIST pending;
+    List_Init(&pending);
+    NTSTATUS status = STATUS_SUCCESS;
+    // This merge only appends to one destination. Map resizes relink nodes
+    // without moving their groups, and source names live through the merge.
+    CONF_MERGE_CACHE cache = { 0 };
+    CONF_SETTING_GROUP* group = map_get(&section->settings_map, Conf_Template);
+    for (ULONG i = 0; group && i < group->count; ++i) {
+        CONF_SETTING* setting = Conf_GroupAt(group, i);
+        if (!Conf_QueueTemplate(data, &pending, NULL, setting->value)) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
     }
 
-    //
-    // copy settings from template section into sandbox section
-    //
-
-    if (tmpl) {
-
-        CONF_SETTING *oset, *nset;
-
-        oset = List_Head(&tmpl->settings);
-        while (oset) {
-
-            if (_wcsnicmp(oset->name, Conf_Tmpl, 5) == 0) {
-                oset = List_Next(oset);
-                continue;
-            }
-
-            nset = Conf_Add_Setting(data, section, oset->name, oset->value, FALSE);
-            if (! nset)
-                return STATUS_INSUFFICIENT_RESOURCES;
-            nset->from_template = TRUE;
-
-            oset = List_Next(oset);
+    // Keep the original breadth-first order. Only a repeat on this path
+    // is a cycle, independent branches may intentionally use the same template.
+    CONF_TEMPLATE_REF* ref;
+    for (ref = List_Head(&pending); NT_SUCCESS(status) && ref; ref = List_Next(ref)) {
+        WCHAR section_name[130];
+        if (wcslen(ref->name) < 119) {
+            wcscpy(section_name, Conf_Template_);
+            wcscat(section_name, ref->name);
+            ref->source = Conf_Get_Section(data, section_name);
+        }
+        if (!ref->source) {
+            Log_Msg_Session(MSG_CONF_MISSING_TMPL, name, ref->name, session_id);
+            continue;
+        }
+        CONF_TEMPLATE_REF* ancestor = ref->parent;
+        while (ancestor && ancestor->source != ref->source)
+            ancestor = ancestor->parent;
+        if (ancestor || ref->source->name == sandbox->name) {
+            Log_Msg_Session(MSG_1417, name, ref->name, session_id);
+            continue;
         }
 
-    } else {
-
-        Log_Msg_Session(MSG_CONF_MISSING_TMPL, name, tmpl_name, session_id);
+        for (CONF_SETTING* item = List_Head(&ref->source->settings); item; item = List_Next(item)) {
+            // A virtual definition may already have expanded its nested references.
+            if (item->owner || _wcsnicmp(item->name, Conf_Tmpl, 5) == 0)
+                continue;
+            CONF_SETTING* copy = Conf_Add_Setting(data, sandbox, NULL, NULL, FALSE, item, &cache);
+            if (!copy) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            // DefaultTemplates is a separate source. Its copies never extend that source.
+            if (section == sandbox && group && cache.group == group &&
+                    !Conf_QueueTemplate(data, &pending, ref, copy->value)) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+        }
     }
 
-    return STATUS_SUCCESS;
+    while ((ref = List_Head(&pending)) != NULL) {
+        List_Remove(&pending, ref);
+        Mem_Free(ref, sizeof(CONF_TEMPLATE_REF));
+    }
+    return status;
 }
 
 
@@ -1325,43 +1559,23 @@ _FX const WCHAR *Conf_Get_Helper(
     const WCHAR *section_name, const WCHAR *setting_name,
     ULONG *index, BOOLEAN skip_tmpl)
 {
-    WCHAR *value;
-    CONF_SECTION *section;
-    CONF_SETTING *setting;
-
-    value = NULL;
-
     *index &= CONF_INDEX_MASK;
+    CONF_SECTION* section = Conf_Find_Sections(&Conf_Data, section_name);
+    if (!section || (skip_tmpl && section->from_template))
+        return NULL;
+    CONF_SETTING_GROUP* group = map_get(&section->settings_map, setting_name);
+    if (!group)
+        return NULL;
 
-	section = Conf_Find_Sections(&Conf_Data, section_name);
-    if (skip_tmpl && section && section->from_template)
-        section = NULL;
-
-    if (section) {
-
-        //
-        // use a keyed iterator to quickly go through all matching settings
-        //
-
-        map_iter_t iter2 = map_key_iter(&section->settings_map, setting_name);
-	    while (map_next(&section->settings_map, &iter2)) {
-            setting = iter2.value;
-            if (skip_tmpl && setting->from_template) {
-                // we can break because template settings come after
-                // all non-template settings
-                break;
-            }
-            if (*index == 0) {
-                value = setting->value;
-				if (setting->from_template)
-					*index = CONF_GET_NO_TEMPLS;
-                break;
-            }
-            --(*index);
-        }
+    ULONG count = skip_tmpl ? group->local_count : group->count;
+    if (*index >= count) {
+        // Conf_GetEx continues at this ordinal in GlobalSettings.
+        *index -= count;
+        return NULL;
     }
-
-    return value;
+    CONF_SETTING* setting = Conf_GroupAt(group, *index);
+    *index = setting->owner ? CONF_GET_NO_TEMPLS : 0;
+    return setting->value;
 }
 
 
@@ -1431,7 +1645,7 @@ _FX const WCHAR *Conf_Get_Setting_Name(
         setting = List_Head(&section->settings);
         while (setting) {
 
-            if (skip_tmpl && setting->from_template) {
+            if (skip_tmpl && setting->owner) {
                 // we can break because template settings come after
                 // all non-template settings
                 break;
@@ -1505,6 +1719,8 @@ _FX const WCHAR *Conf_Get_Prop(
 
 //---------------------------------------------------------------------------
 // Conf_GetEx
+// Borrowed results follow the Conf_Get pin-through-final-use contract,
+// including names and properties returned without copying.
 //---------------------------------------------------------------------------
 
 
@@ -1716,43 +1932,11 @@ _FX NTSTATUS Conf_Api_Reload(PROCESS *proc, ULONG64 *parms)
 
     //DbgPrint("Conf_Api_Reload\n");
 
+    // Conf_Read already handles a missing Sandboxie.ini. A failed read
+    // (including missing Templates.ini) must leave the active generation intact.
     status = Conf_Read((ULONG)parms[1]);
-
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND ||
-        status == STATUS_OBJECT_PATH_NOT_FOUND) {
-
-        //
-        // if configuration file was removed, reset configuration
-        //
-
-        POOL *pool;
-
-        KIRQL irql;
-        KeRaiseIrql(APC_LEVEL, &irql);
-        ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
-
-        pool = Conf_Data.pool;
-
-        Conf_Data.pool = NULL;
-        List_Init(&Conf_Data.sections);
-    	map_init(&Conf_Data.sections_map, NULL);
-    	Conf_Data.sections_map.func_key_size = NULL;
-		Conf_Data.sections_map.func_match_key = &str_map_match;
-		Conf_Data.sections_map.func_hash_key = &str_map_hash;
-        map_resize(&Conf_Data.sections_map, 16); // prepare some buckets for better performance  
-
-		Conf_Data.home = FALSE;
-        Conf_Data.path = NULL;
-        Conf_Data.encoding = 0;
-
-        ExReleaseResourceLite(Conf_Lock);
-        KeLowerIrql(irql);
-
-        if (pool)
-            Pool_Delete(pool);
-
-        status = STATUS_SUCCESS;
-    }
+    if (!NT_SUCCESS(status))
+        goto finish;
 
     //
     // Check the reconfigure drier flag and if its set, load/unload the components accordingly
@@ -1976,38 +2160,157 @@ release_and_return:
 
 
 //---------------------------------------------------------------------------
-// Conf_Drop_Section
+// Setting and section cleanup
 //---------------------------------------------------------------------------
+
+
+_FX void Conf_FreeSetting(CONF_SETTING* setting)
+{
+    // Writers either own the unpublished pool or hold Conf_Lock exclusively
+    // with no readers. Index entries borrow records and never release them.
+    CONF_SETTING* owner = setting->owner;
+    CONF_SETTING* source = owner ? owner : setting;
+    if (!source->ref_count) {
+        ASSERT(FALSE);
+        return;
+    }
+    --source->ref_count;
+    if (owner)
+        Mem_Free(setting, setting->allocation_size);
+    if (!source->ref_count)
+        Mem_Free(source, source->allocation_size);
+}
+
+
+_FX void Conf_RemoveLocal(CONF_SECTION* section, const WCHAR* name,
+    const WCHAR* value, CONF_SETTING* keep)
+{
+    CONF_SETTING_GROUP* group = map_get(&section->settings_map, name);
+    if (!group)
+        return;
+
+    ULONG out = 0;
+    for (ULONG i = 0; i < group->count; ++i) {
+        CONF_SETTING* item = Conf_GroupAt(group, i);
+        if (i < group->local_count && item != keep && (!value || !_wcsicmp(item->value, value))) {
+            List_Remove(&section->settings, item);
+            Conf_FreeSetting(item);
+        } else {
+            if (out != i)
+                group->entries[out] = item;
+            ++out;
+        }
+    }
+    if (!out) {
+        Conf_FreeEntries(group);
+        map_remove(&section->settings_map, name);
+    } else {
+        group->local_count -= group->count - out;
+        group->count = out;
+    }
+}
+
+
+_FX void Conf_ClearSettings(CONF_SECTION* section)
+{
+    Conf_ClearIndex(section);
+    CONF_SETTING* setting;
+    while ((setting = List_Head(&section->settings)) != NULL) {
+        List_Remove(&section->settings, setting);
+        Conf_FreeSetting(setting);
+    }
+}
 
 
 _FX NTSTATUS Conf_Drop_Section(CONF_DATA *data, CONF_SECTION *section)
 {
-    CONF_SETTING *setting;
-
     List_Remove(&data->sections, section);
     map_remove(&data->sections_map, section->name);
+    Conf_ClearSettings(section);
+    if (section->include_path)
+        Mem_FreeString(section->include_path);
+    Mem_FreeString(section->name);
+    Mem_Free(section, sizeof(CONF_SECTION));
+    return STATUS_SUCCESS;
+}
 
-    setting = List_Head(&section->settings);
-    while (setting) {
 
-        CONF_SETTING *next_setting = List_Next(setting);
+//---------------------------------------------------------------------------
+// Conf_UpdateTemplates
+//---------------------------------------------------------------------------
 
-        if(setting->name)
-            Mem_FreeString(setting->name);
-        if(setting->value)
-            Mem_FreeString(setting->value);
-        Mem_Free(setting, sizeof(CONF_SETTING));
 
-        setting = next_setting;
+_FX NTSTATUS Conf_UpdateTemplates(CONF_DATA* data, CONF_SECTION* section,
+    const WCHAR* setting_name, const WCHAR* value, ULONG mode)
+{
+    // Build a replacement index over borrowed locals. Only new items belong
+    // to the staged list until the entire expansion has succeeded.
+    CONF_SECTION staged = { 0 };
+    staged.name = section->name;
+    Conf_InitSettings(data, &staged);
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    CONF_SETTING_GROUP* target = (mode == CONF_UPDATE_VALUE || mode == CONF_REMOVE_VALUE)
+        ? map_get(&section->settings_map, setting_name) : NULL;
+    const WCHAR* remove_value = mode == CONF_REMOVE_VALUE ? value : NULL;
+    map_iter_t iter = map_iter();
+    while (map_next(&section->settings_map, &iter)) {
+        CONF_SETTING_GROUP* group = iter.value;
+        for (ULONG i = 0; i < group->local_count; ++i) {
+            CONF_SETTING* item = Conf_GroupAt(group, i);
+            if (group == target && (!remove_value || !_wcsicmp(item->value, remove_value)))
+                continue;
+            if (!Conf_IndexSetting(data, &staged, item, NULL))
+                goto failed;
+        }
     }
 
-    if(section->include_path)
-        Mem_FreeString(section->include_path);
-    if(section->name)
-        Mem_FreeString(section->name);
-    Mem_Free(section, sizeof(CONF_SECTION));
+    CONF_SETTING* added = NULL;
+    if ((mode == CONF_APPEND_VALUE || mode == CONF_UPDATE_VALUE) && value) {
+        added = Conf_Add_Setting(data, &staged, setting_name, value, TRUE, NULL, NULL);
+        if (!added)
+            goto failed;
+    }
 
+    ULONG session_id = 0;
+    MyGetSessionId(&session_id);
+    status = Conf_Merge_Templates(data, session_id, &staged, &staged, section->name);
+    if (!NT_SUCCESS(status))
+        goto failed;
+    if (section == Conf_Find_Sections(data, Conf_GlobalSettings)) {
+        CONF_SECTION* common = Conf_Find_Sections(data, Conf_DefaultTemplates);
+        if (common) {
+            status = Conf_Merge_Templates(data, session_id, &staged, common, Conf_DefaultTemplates);
+            if (!NT_SUCCESS(status))
+                goto failed;
+        }
+    }
+
+    // The original list retains its local enumeration order, including
+    // synthetic imported roots whose list and lookup positions differ.
+    CONF_SETTING* item = List_Head(&section->settings);
+    while (item) {
+        CONF_SETTING* next = List_Next(item);
+        if (item->owner || (target && map_get(&section->settings_map, item->name) == target &&
+                (!remove_value || !_wcsicmp(item->value, remove_value)))) {
+            List_Remove(&section->settings, item);
+            Conf_FreeSetting(item);
+        }
+        item = next;
+    }
+    Conf_ClearIndex(section);
+    section->settings_map = staged.settings_map;
+    while ((item = List_Head(&staged.settings)) != NULL) {
+        List_Remove(&staged.settings, item);
+        if (item == added)
+            List_Insert_Before(&section->settings, NULL, item);
+        else
+            List_Insert_After(&section->settings, NULL, item);
+    }
     return STATUS_SUCCESS;
+
+failed:
+    Conf_ClearSettings(&staged);
+    return status;
 }
 
 
@@ -2017,122 +2320,41 @@ _FX NTSTATUS Conf_Drop_Section(CONF_DATA *data, CONF_SECTION *section)
 
 
 _FX NTSTATUS Conf_Update(
-    CONF_DATA *data, const WCHAR* section_name, 
+    CONF_DATA *data, const WCHAR* section_name,
     const WCHAR* setting_name, const WCHAR* value_ptr, ULONG uMode)
 {
-	NTSTATUS status = STATUS_SUCCESS;
-
-    CONF_SECTION *section;
-    CONF_SETTING *setting;
-
-    //
-    // find an existing section by that name or create a new one
-    //
-
-    section = Conf_Find_Sections(data, section_name);
-
-    if (! section) {
-        
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN created = FALSE;
+    CONF_SECTION* section = Conf_Find_Sections(data, section_name);
+    if (!section) {
         if (uMode == CONF_REMOVE_VALUE || uMode == CONF_REMOVE_SECTION)
-			return STATUS_SUCCESS; // nothing to do
-
+            return STATUS_SUCCESS;
+        if (!data->pool)
+            return STATUS_DEVICE_NOT_READY;
         section = Conf_Add_Sections(data, section_name, TRUE);
-        if (! section)
+        if (!section)
             return STATUS_INSUFFICIENT_RESOURCES;
-
         section->is_virtual = TRUE;
+        created = TRUE;
     }
-
     if (uMode == CONF_REMOVE_SECTION)
-    {
-        //
-        // remove the section
-        //
+        return Conf_Drop_Section(data, section);
 
-		return Conf_Drop_Section(data, section);
+    if (uMode == CONF_UPDATE_TEMPLATES || !_wcsicmp(setting_name, Conf_Template)) {
+        status = Conf_UpdateTemplates(data, section, setting_name, value_ptr, uMode);
+    } else {
+        // Reserve and insert before discarding any previous values.
+        CONF_SETTING* added = NULL;
+        if (uMode != CONF_REMOVE_VALUE && value_ptr) {
+            added = Conf_Add_Setting(data, section, setting_name, value_ptr, TRUE, NULL, NULL);
+            if (!added)
+                status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (NT_SUCCESS(status) && uMode != CONF_APPEND_VALUE)
+            Conf_RemoveLocal(section, setting_name, uMode == CONF_REMOVE_VALUE ? value_ptr : NULL, added);
     }
-
-	if ((uMode == CONF_UPDATE_VALUE || uMode == CONF_APPEND_VALUE /*|| uMode == CONF_INSERT_VALUE*/ || uMode == CONF_REMOVE_VALUE) && setting_name)
-    {
-        if (uMode != CONF_APPEND_VALUE /*&& uMode != CONF_INSERT_VALUE*/)
-        {
-            //
-			// remove all old values
-            //
-
-            map_iter_t iter = map_key_iter(&section->settings_map, setting_name); // keyed iterator
-            for(map_next(&section->settings_map, &iter); iter.node; ) {
-                setting = iter.value;
-                if (setting->from_template) 
-                    break;
-
-                if (!(uMode == CONF_REMOVE_VALUE && value_ptr && _wcsicmp(setting->value, value_ptr) != 0)) { // we are not looking for one specific value
-                    map_erase(&section->settings_map, &iter);
-                    List_Remove(&section->settings, setting);
-
-                    if (setting->name)
-                        Mem_FreeString(setting->name);
-                    if (setting->value)
-                        Mem_FreeString(setting->value);
-                    Mem_Free(setting, sizeof(CONF_SETTING));
-                }
-                else
-                    map_next(&section->settings_map, &iter);
-            }
-        }
-
-        if (uMode != CONF_REMOVE_VALUE && value_ptr)
-        {
-            //
-            // add the new value
-            //
-
-            setting = Conf_Add_Setting(data, section, setting_name, value_ptr, TRUE);
-
-            if (!setting)
-                return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    //
-	// Update templates if needed
-    //
-
-    if (uMode == CONF_UPDATE_TEMPLATES || (setting_name && _wcsicmp(setting_name, Conf_Template) == 0))
-    {
-        ULONG session_id = 0;
-        MyGetSessionId(&session_id);
-
-        if (uMode != CONF_APPEND_VALUE /*&& uMode != CONF_INSERT_VALUE*/)
-        {
-            map_iter_t iter = map_iter();
-            for(map_next(&section->settings_map, &iter); iter.node; ) {
-                setting = iter.value;
-                if (setting->from_template) {
-                    map_erase(&section->settings_map, &iter);
-                    List_Remove(&section->settings, setting);
-
-                    if (setting->name)
-                        Mem_FreeString(setting->name);
-                    if (setting->value)
-                        Mem_FreeString(setting->value);
-                    Mem_Free(setting, sizeof(CONF_SETTING));
-                }
-                else
-                    map_next(&section->settings_map, &iter);                    
-            }
-        }
-
-		if (uMode == CONF_UPDATE_TEMPLATES || (uMode == CONF_REMOVE_VALUE && value_ptr)) // remove one specific template, read all others
-        {
-            status = Conf_Merge_Templates(data, session_id, section, section, section->name); // rebuild all templates
-        }
-		else if (uMode != CONF_REMOVE_VALUE) // add new template
-		{
-			status = Conf_Merge_Template(data, session_id, value_ptr, section, section->name); // add one template
-		}   
-    }
-
+    if (created && !NT_SUCCESS(status))
+        Conf_Drop_Section(data, section);
     return status;
 }
 
@@ -2214,9 +2436,20 @@ _FX NTSTATUS Conf_Api_Update(PROCESS *proc, ULONG64 *parms)
     }
 
     KIRQL irql;
-    KeRaiseIrql(APC_LEVEL, &irql);
-    ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
+    // Keep the lock after observing zero readers through the entire mutation.
+    while (TRUE) {
+        KeRaiseIrql(APC_LEVEL, &irql);
+        ExAcquireResourceExclusiveLite(Conf_Lock, TRUE);
+        if (Conf_Data.use_count == 0)
+            break;
 
+        ExReleaseResourceLite(Conf_Lock);
+        KeLowerIrql(irql);
+        ZwYieldExecution();
+    }
+
+    // Failed updates may already have removed values or rebuilt part of a section.
+    Conf_InvalidateVirtualSnapshots();
 	status = Conf_Update(&Conf_Data, section_name, setting_name, value_ptr, uMode);
 
     ExReleaseResourceLite(Conf_Lock);
@@ -2236,6 +2469,7 @@ _FX NTSTATUS Conf_Api_Update(PROCESS *proc, ULONG64 *parms)
 
 _FX BOOLEAN Conf_Init(void)
 {
+    List_Init(&Conf_VirtualSnapshots);
     Conf_Data.pool = NULL; //= Pool_Create();
     List_Init(&Conf_Data.sections);
     map_init(&Conf_Data.sections_map, NULL);

@@ -360,8 +360,9 @@ ULONG Process_MatchPathEx(
     LIST *read_list, LIST *write_list,
     const WCHAR** patsrc);
 
-// Process_GetConf:  retrieves a configuration data value for a given process
-// use with Conf_AdjustUseCount to make sure the returned pointer is valid
+// Process_GetConfEx/Process_GetConf return borrowed configuration data and
+// may return an interior pointer. The caller must hold a Conf_AdjustUseCount
+// pin from before the call through the final read or copy of the result.
 
 const WCHAR* Process_GetConfEx(BOX* box, const WCHAR* image_name, const WCHAR* setting);
 const WCHAR* Process_GetConf(PROCESS* proc, const WCHAR* setting);

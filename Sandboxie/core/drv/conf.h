@@ -62,15 +62,16 @@ BOOLEAN Conf_Init(void);
 void Conf_Unload(void);
 
 
-// Conf_AdjustUseCount:  use before and after a sequence of calls
-// to Conf_Get, to make sure the strings returned do not evaporate
-// if Conf_Api_Reload also happens to be called at the same time
+// Conf_AdjustUseCount: pin before lookup and unpin after the final use of
+// borrowed configuration data. Pins may nest; live updates and reload/reset
+// wait for all pins to drain before mutating or invalidating storage.
 
 void Conf_AdjustUseCount(BOOLEAN increase);
 
 
-// Conf_Get:  returns a pointer to string configuration data.  use
-// with Conf_AdjustUseCount to make sure the returned pointer is valid
+// Conf_Get: returns borrowed configuration data, including enumerated names
+// and some properties. Hold a Conf_AdjustUseCount pin from before lookup
+// through the final read or copy; the getter's lock does not protect later use.
 
 const WCHAR *Conf_Get(
     const WCHAR *section, const WCHAR *setting, ULONG index);

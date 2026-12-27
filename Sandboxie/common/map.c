@@ -39,12 +39,14 @@ VOID map_free(void* pool, void* ptr)
 #else
 VOID* map_alloc(void* pool, size_t size)
 {
-    if (!pool) return NULL;
+    if (!pool || size > 0xFFFFFFFFu - sizeof(size_t)) return NULL;
+    size += sizeof(size_t); // Pool_Free needs the full allocation, including this header.
 #ifdef KERNEL_MODE
-	size_t* base = Mem_Alloc(pool, sizeof(size_t) + size);
+	size_t* base = Mem_Alloc(pool, (ULONG)size);
 #else
-    size_t* base = (size_t*)Pool_Alloc((struct POOL*)pool, sizeof(size_t) + size);
+    size_t* base = (size_t*)Pool_Alloc((struct POOL*)pool, (ULONG)size);
 #endif
+    if (!base) return NULL;
     *base++ = size;
     return base;
 }

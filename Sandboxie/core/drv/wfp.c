@@ -629,26 +629,31 @@ BOOLEAN WFP_LoadRules(LIST* NetFwRules, PROCESS* proc)
 {
 	List_Init(NetFwRules);
 
-    for (ULONG index = 0; ; ++index) {
+    Conf_AdjustUseCount(TRUE);
+    __try {
+        for (ULONG index = 0; ; ++index) {
 
-        const WCHAR *value = Conf_Get(proc->box->name, L"NetworkAccess", index);
-        if (! value)
-            break;
+            const WCHAR *value = Conf_Get(proc->box->name, L"NetworkAccess", index);
+            if (! value)
+                break;
 
-        ULONG level = -1;
-        const WCHAR *found_value = Process_MatchImageAndGetValue(proc->box, value, proc->image_name, &level);
-        if (!found_value)
-            continue;
+            ULONG level = -1;
+            const WCHAR *found_value = Process_MatchImageAndGetValue(proc->box, value, proc->image_name, &level);
+            if (!found_value)
+                continue;
 
-        NETFW_RULE* rule = NetFw_AllocRule(NULL, level);
-        if (!rule) {
-            Log_Msg_Process(MSG_1201, NULL, NULL, proc->box->session_id, proc->pid);
-			return FALSE;
+            NETFW_RULE* rule = NetFw_AllocRule(NULL, level);
+            if (!rule) {
+                Log_Msg_Process(MSG_1201, NULL, NULL, proc->box->session_id, proc->pid);
+                return FALSE;
+            }
+
+            NetFw_ParseRule(rule, found_value);
+
+            NetFw_AddRule(NetFwRules, rule);
         }
-
-		NetFw_ParseRule(rule, found_value);
-
-		NetFw_AddRule(NetFwRules, rule);
+    } __finally {
+        Conf_AdjustUseCount(FALSE);
     }
 
 	return TRUE;

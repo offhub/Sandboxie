@@ -21,6 +21,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - MiscHelpers.dll was split into CoreHelpers.dll and GuiHelpers.dll, and the code shared by both products was moved out of QSbieAPI.dll into QBoxAPI.dll
 - cross-boundary handle-duplication broker (API_DUPLICATE_OBJECT) is now disabled by default 
   - it has no known use in normal operation and widens the sandbox boundary; a box that needs it must set 'AllowCrossBoundaryHandleDuplication=y', and blocked attempts are logged as SBIE2340 (naming the program) so it can be allowed for a specific peer via OpenIpcPath=$:ProcessName.exe or AllowUnnamedSectionDuplication=y
+- reduced configuration loading time and driver memory use, especially when multiple sandboxes share templates
 
 ### Fixed
 - fixed commands sent to SandMan during startup being lost before connection [#5808](https://github.com/sandboxie-plus/Sandboxie/pull/5808)

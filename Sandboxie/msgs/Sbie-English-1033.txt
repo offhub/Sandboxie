@@ -352,6 +352,14 @@ SBIE1415 Portable box name mismatch (ini name must match box section) in a box i
 SBIE1416 Portable box name is already in use by another box, include %3
 .
 
+1417;evt;pop;wrn;01
+SBIE1417 Skipping circular reference to template %3 in section %2
+.
+
+1418;evt;pop;wrn;01
+SBIE1418 Sandboxie.ini has no [GlobalSettings] section. Default templates are skipped, which may affect application compatibility and sandbox restrictions.
+.
+
 #----------------------------------------------------------------------------
 # SbieDrv
 #
