@@ -246,9 +246,22 @@ static P_WinHttpSetTimeouts __sys_WinHttpSetTimeouts = NULL;
 // are allocated separately, including for A/AAAA answers used by raw sockets.
 C_ASSERT(FIELD_OFFSET(DOH_RESULT, RawResponseLen) + sizeof(DWORD) == sizeof(DOH_RESULT));
 
+// RD and CD occupy the low word alongside DO. The high word holds the EDNS size.
+static ULONG EncDns_QueryKey(BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options)
+{
+    ULONG flags = options && options->UseDnsFlags
+        ? options->DnsFlags & (DNS_FLAG_RD | DNS_FLAG_CD) : DNS_FLAG_RD;
+    ULONG payload = options ? options->EdnsPayloadSize : 0;
+    if (dnssec_ok && !payload)
+        payload = DNS_MAX_EDNS0_PAYLOAD;
+    return (payload << 16) | flags | (dnssec_ok ? DNS_EDNS_FLAG_DO : 0);
+}
+
 typedef struct _DOH_CACHE_ENTRY {
+    ULONG queryKey;
     WCHAR domain[DOH_DOMAIN_MAX_LEN];
     USHORT qtype;
+    ULONGLONG storedAt;
     ULONGLONG expiry;           // Tick count when entry expires
     BYTE resultFields[FIELD_OFFSET(DOH_RESULT, RawResponse)];
     BYTE* rawResponse;
@@ -316,8 +329,10 @@ typedef struct _DOH_PENDING_QUERY {
     WCHAR Domain[DOH_DOMAIN_MAX_LEN];  // Domain being queried
     USHORT QType;               // Query type (A/AAAA)
     HANDLE Event;               // Event signaled when query completes
-    volatile LONG WaiterCount;  // Number of threads waiting on this query
-    volatile LONG Completed;    // 1 if query completed (success or failure)
+    ULONG QueryKey;
+    DOH_RESULT* Result;         // Allocated only when a second caller joins.
+    LONG References;            // Owner and attached waiters, under g_DohPendingLock.
+    BOOLEAN Completed;
     BOOLEAN Valid;              // Entry is active
 } DOH_PENDING_QUERY;
 
@@ -407,17 +422,17 @@ static BOOLEAN EncDns_ParseUrlToServer(const WCHAR* url, DOH_SERVER* server);
 static BOOLEAN EncDns_LoadBackends(void);
 static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out);
 static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt);
-static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt);
+static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, CHAR http3Mode, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt);
 
 // Helper functions for DoH_HttpRequest_WinHttp decomposition
-static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, ULONGLONG now, DOH_PROTOCOL_SELECTION* result);
+static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, CHAR http3Mode, ULONGLONG now, DOH_PROTOCOL_SELECTION* result);
 static void DoH_ConfigureSecurityOptions(HINTERNET hRequest, DOH_SERVER* server);
-static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server, 
+static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server, CHAR http3Mode,
     DOH_PROTOCOL_SELECTION* proto, BOOLEAN* result, DWORD* bytes_read, ULONGLONG now, DWORD* proto_used_out);
-static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, const WCHAR* domain, DOH_RESULT* pResult);
+static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, const WCHAR* domain, USHORT qtype, DOH_RESULT* pResult, BOOLEAN* negative);
 static BOOLEAN DoH_ParseJsonResponse(const WCHAR* json, DOH_RESULT* pResult);
-static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, DOH_RESULT* pResult);
-static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESULT* pResult, BOOLEAN is_failure, BOOLEAN is_bind_failure);
+static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, ULONG queryKey, BOOLEAN logMiss, DOH_RESULT* pResult);
+static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, ULONG queryKey, const DOH_RESULT* pResult, BOOLEAN is_failure, BOOLEAN is_bind_failure, BOOLEAN negative);
 
 typedef struct _ENCDNS_VISITED {
     BOOLEAN tried[DOH_MAX_CONFIG_LINES][DOH_MAX_SERVERS_PER_LINE];
@@ -764,7 +779,7 @@ static void DoH_ReleasePooledConnection(HINTERNET hConnect, BOOLEAN shouldClose)
 //          *pCreated set to TRUE if caller created (and must perform HTTP request)
 //          *pCreated set to FALSE if entry already existed (caller should wait)
 //          NULL if table full or not initialized
-static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, USHORT qtype, BOOLEAN* pCreated)
+static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, USHORT qtype, ULONG queryKey, BOOLEAN* pCreated)
 {
     if (!InterlockedCompareExchange(&g_DohPendingLockValid, 0, 0))
         return NULL;
@@ -775,11 +790,19 @@ static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, U
 
     // Search for existing pending query
     for (ULONG i = 0; i < DOH_MAX_PENDING_QUERIES; i++) {
-        if (g_DohPendingQueries[i].Valid && 
+        if (g_DohPendingQueries[i].Valid && !g_DohPendingQueries[i].Completed &&
+            g_DohPendingQueries[i].QueryKey == queryKey &&
             g_DohPendingQueries[i].QType == qtype &&
             _wcsicmp(g_DohPendingQueries[i].Domain, domain) == 0) {
-            // Found! Increment waiter count
-            InterlockedIncrement(&g_DohPendingQueries[i].WaiterCount);
+            DOH_PENDING_QUERY* pending = &g_DohPendingQueries[i];
+            if (!pending->Result) {
+                pending->Result = (DOH_RESULT*)HeapAlloc(GetProcessHeap(), 0, sizeof(DOH_RESULT));
+                if (!pending->Result) {
+                    LeaveCriticalSection(&g_DohPendingLock);
+                    return NULL; // Resolve independently if we cannot share the result.
+                }
+            }
+            ++pending->References;
             LeaveCriticalSection(&g_DohPendingLock);
             return &g_DohPendingQueries[i];
         }
@@ -799,8 +822,9 @@ static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, U
             g_DohPendingQueries[i].Domain[255] = L'\0';
             g_DohPendingQueries[i].QType = qtype;
             g_DohPendingQueries[i].Event = hEvent;
-            g_DohPendingQueries[i].WaiterCount = 0;
-            g_DohPendingQueries[i].Completed = 0;
+            g_DohPendingQueries[i].QueryKey = queryKey;
+            g_DohPendingQueries[i].References = 1;
+            g_DohPendingQueries[i].Completed = FALSE;
             g_DohPendingQueries[i].Valid = TRUE;
             *pCreated = TRUE;
 
@@ -824,67 +848,35 @@ static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, U
 }
 
 // Complete pending query and signal all waiters
-static void EncDns_CompletePendingQuery(DOH_PENDING_QUERY* pending)
+static void EncDns_CompletePendingQuery(DOH_PENDING_QUERY* pending, const DOH_RESULT* result)
 {
-    if (!pending)
-        return;
+    EnterCriticalSection(&g_DohPendingLock);
+    if (pending->Result)
+        memcpy(pending->Result, result, sizeof(*result));
+    pending->Completed = TRUE;
+    LONG waiters = pending->References - 1;
+    LeaveCriticalSection(&g_DohPendingLock);
 
-    // Mark as completed and signal event
-    InterlockedExchange(&pending->Completed, 1);
-    if (pending->Event) {
-        SetEvent(pending->Event);
-    }
-
+    // The owner holds its reference through publication and signaling.
+    SetEvent(pending->Event);
     if (DNS_DebugFlag) {
         WCHAR msg[512];
-        Sbie_snwprintf(msg, 512, L"[EncDns] Completed pending query for %s (waiters: %d)", 
-            pending->Domain, pending->WaiterCount);
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"[EncDns] Completed pending query for %s (waiters: %d)",
+            pending->Domain, waiters);
         SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
     }
 }
 
-// Remove pending query entry (called by last thread to leave)
-static void EncDns_RemovePendingQuery(DOH_PENDING_QUERY* pending)
-{
-    if (!pending || !InterlockedCompareExchange(&g_DohPendingLockValid, 0, 0))
-        return;
-
-    EnterCriticalSection(&g_DohPendingLock);
-
-    // Check if a new waiter attached to this query while we were waiting for the lock.
-    // If WaiterCount >= 0, it means there are active waiters (or a new waiter just arrived),
-    // so we must NOT remove the entry yet. The last waiter to leave will remove it.
-    if (pending->WaiterCount >= 0) {
-        LeaveCriticalSection(&g_DohPendingLock);
-        return;
-    }
-
-    // Close event handle
-    if (pending->Event) {
-        CloseHandle(pending->Event);
-        pending->Event = NULL;
-    }
-
-    // Clear entry
-    memset(pending, 0, sizeof(DOH_PENDING_QUERY));
-
-    LeaveCriticalSection(&g_DohPendingLock);
-}
-
-// Decrement waiter count and clean up if last waiter
 static void EncDns_ReleaseWaiter(DOH_PENDING_QUERY* pending)
 {
-    if (!pending)
-        return;
-
-    LONG count = InterlockedDecrement(&pending->WaiterCount);
-    
-    // If we're the last waiter and query is completed, clean up
-    // Note: The original querier doesn't decrement WaiterCount, so when it reaches -1
-    // all waiters have left and we can clean up
-    if (count < 0 && pending->Completed) {
-        EncDns_RemovePendingQuery(pending);
+    EnterCriticalSection(&g_DohPendingLock);
+    if (--pending->References == 0) {
+        CloseHandle(pending->Event);
+        if (pending->Result)
+            HeapFree(GetProcessHeap(), 0, pending->Result);
+        memset(pending, 0, sizeof(*pending));
     }
+    LeaveCriticalSection(&g_DohPendingLock);
 }
 
 //---------------------------------------------------------------------------
@@ -1655,6 +1647,10 @@ _FX void DoH_Cleanup(void)
                 CloseHandle(g_DohPendingQueries[i].Event);
                 g_DohPendingQueries[i].Event = NULL;
             }
+            if (g_DohPendingQueries[i].Result) {
+                HeapFree(GetProcessHeap(), 0, g_DohPendingQueries[i].Result);
+                g_DohPendingQueries[i].Result = NULL;
+            }
             g_DohPendingQueries[i].Valid = FALSE;
         }
         
@@ -2180,11 +2176,52 @@ static void DoH_ResetHttp3Failures(DOH_SERVER* server)
     LeaveCriticalSection(&g_DohConfigLock);
 }
 
+// Age only the caller's copy. The cache lifetime can differ from the wire TTL.
+static void EncDns_AgeResult(DOH_RESULT* result, ULONG elapsed)
+{
+    if (!elapsed)
+        return;
+
+    result->TTL = result->TTL > elapsed ? result->TTL - elapsed : 0;
+    BYTE* packet = result->RawResponse;
+    int length = (int)result->RawResponseLen;
+    if (length < (int)sizeof(DNS_WIRE_HEADER))
+        return;
+
+    const DNS_WIRE_HEADER* header = (const DNS_WIRE_HEADER*)packet;
+    int offset = sizeof(*header);
+    int questions = _ntohs(header->Questions);
+    int records = _ntohs(header->AnswerRRs) + _ntohs(header->AuthorityRRs) + _ntohs(header->AdditionalRRs);
+    for (int i = 0; i < questions; ++i) {
+        if (!DNS_WireSkipName(packet, length, &offset) || offset + 4 > length)
+            return;
+        offset += 4;
+    }
+
+    for (int i = 0; i < records; ++i) {
+        USHORT type, size;
+        ULONG ttl;
+        if (!DNS_WireSkipName(packet, length, &offset) ||
+            !DNS_WireReadU16(packet, length, offset, &type) ||
+            !DNS_WireReadU32(packet, length, offset + 4, &ttl) ||
+            !DNS_WireReadU16(packet, length, offset + 8, &size) ||
+            offset + 10 + size > length)
+            return;
+
+        // OPT uses this field for the extended RCODE, version and flags.
+        if (type != DNS_TYPE_OPT) {
+            ULONG remaining = _htonl(ttl > elapsed ? ttl - elapsed : 0);
+            memcpy(packet + offset + 4, &remaining, sizeof(remaining));
+        }
+        offset += 10 + size;
+    }
+}
+
 //---------------------------------------------------------------------------
 // EncDns_CacheLookup
 //---------------------------------------------------------------------------
 
-static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, DOH_RESULT* pResult)
+static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, ULONG queryKey, BOOLEAN logMiss, DOH_RESULT* pResult)
 {
     ULONGLONG now;
     int i;
@@ -2192,23 +2229,24 @@ static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, DOH_RESULT*
     if (!InterlockedCompareExchange(&g_DohCacheLockValid, 0, 0))
         return FALSE;
 
-    now = GetTickCount64();
-
     EnterCriticalSection(&g_DohCacheLock);
+    now = GetTickCount64();
 
     for (i = 0; i < DOH_CACHE_SIZE; i++) {
         if (g_DohCache[i].valid &&
-            g_DohCache[i].qtype == qtype &&
+            g_DohCache[i].qtype == qtype && g_DohCache[i].queryKey == queryKey &&
             _wcsicmp(g_DohCache[i].domain, domain) == 0) {
             
             if (now < g_DohCache[i].expiry) {
                 const DOH_CACHE_ENTRY* entry = &g_DohCache[i];
                 BOOLEAN is_failure = entry->is_failure;
+                ULONG elapsed = (ULONG)((now - entry->storedAt) / 1000ULL);
                 memcpy(pResult, entry->resultFields, sizeof(entry->resultFields));
                 pResult->RawResponseLen = entry->rawResponseLen;
                 if (entry->rawResponseLen)
                     memcpy(pResult->RawResponse, entry->rawResponse, entry->rawResponseLen);
                 LeaveCriticalSection(&g_DohCacheLock);
+                EncDns_AgeResult(pResult, elapsed);
                 
                 if (DNS_DebugFlag && !DNS_ShouldSuppressLogTagged(domain, DNS_ENCDNS_LOG_TAG)) {
                     WCHAR msg[512];
@@ -2229,7 +2267,7 @@ static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, DOH_RESULT*
 
     LeaveCriticalSection(&g_DohCacheLock);
 
-    if (DNS_DebugFlag && !DNS_ShouldSuppressLogTagged(domain, DNS_ENCDNS_LOG_TAG)) {
+    if (logMiss && DNS_DebugFlag && !DNS_ShouldSuppressLogTagged(domain, DNS_ENCDNS_LOG_TAG)) {
         WCHAR msg[512];
         Sbie_snwprintf(msg, 512, L"[EncDns] Cache MISS: %s (Type: %s)", domain, DNS_GetTypeName(qtype));
         SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
@@ -2310,7 +2348,7 @@ static BOOLEAN DoH_BuildDnsQuery(
 // EncDns_CacheStore
 //---------------------------------------------------------------------------
 
-static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESULT* pResult, BOOLEAN is_failure, BOOLEAN is_bind_failure)
+static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, ULONG queryKey, const DOH_RESULT* pResult, BOOLEAN is_failure, BOOLEAN is_bind_failure, BOOLEAN negative)
 {
     ULONGLONG now;
     ULONGLONG ttl_ms;
@@ -2320,6 +2358,9 @@ static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESUL
     BOOLEAN found_empty = FALSE;
 
     if (!InterlockedCompareExchange(&g_DohCacheLockValid, 0, 0))
+        return;
+
+    if (negative && !pResult->TTL)
         return;
 
     // Prepare the new packet before replacing a usable entry. Allocation
@@ -2372,11 +2413,13 @@ static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESUL
     wcsncpy(entry->domain, domain, ARRAYSIZE(entry->domain) - 1);
     entry->domain[ARRAYSIZE(entry->domain) - 1] = L'\0';
     entry->qtype = qtype;
+    entry->queryKey = queryKey;
     ttl_ms = (ULONGLONG)pResult->TTL * 1000ULL;
-    if (ttl_ms < 5000ULL)          // 5 second minimum to prevent cache bypass via TTL=0
+    if (!negative && ttl_ms < 5000ULL) // Keep the existing positive-answer floor.
         ttl_ms = 5000ULL;
     if (ttl_ms > (ULONGLONG)604800000ULL) // 7 days safety cap
         ttl_ms = (ULONGLONG)604800000ULL;
+    entry->storedAt = now;
     entry->expiry = now + ttl_ms;
     memcpy(entry->resultFields, pResult, sizeof(entry->resultFields));
     entry->rawResponse = packet;
@@ -2389,7 +2432,8 @@ static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESUL
 
     if (DNS_DebugFlag) {
         WCHAR msg[512];
-        Sbie_snwprintf(msg, 512, L"[EncDns] Cached: %s (Type: %s, TTL: %d)", domain, DNS_GetTypeName(qtype), pResult->TTL);
+        Sbie_snwprintf(msg, 512, L"[EncDns] Cached: %s (Type: %s, TTL: %lu, effective: %llu ms)",
+            domain, DNS_GetTypeName(qtype), pResult->TTL, ttl_ms);
         SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
     }
 }
@@ -2520,7 +2564,7 @@ static BOOLEAN DoH_IsIPAddress(const WCHAR* hostname)
 // Returns: TRUE if protocol selection succeeded, FALSE if HTTP/3 required but unavailable
 //---------------------------------------------------------------------------
 
-static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, ULONGLONG now, DOH_PROTOCOL_SELECTION* result)
+static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, CHAR http3Mode, ULONGLONG now, DOH_PROTOCOL_SELECTION* result)
 {
     if (!result)
         return FALSE;
@@ -2534,7 +2578,7 @@ static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, ULONGLONG now, DOH_PRO
     result->Http3Enabled = FALSE;
     result->DecisionReason = L"http2";
 
-    if (server->Http3Mode == 1) {
+    if (http3Mode == 1) {
         // HTTP/3 only: do not allow HTTP/2 fallback
         if (!result->CanUseHttp3) {
             if (DNS_TraceFlag) {
@@ -2549,7 +2593,7 @@ static BOOLEAN DoH_SelectProtocolMode(DOH_SERVER* server, ULONGLONG now, DOH_PRO
         result->ProtocolMask = WINHTTP_PROTOCOL_FLAG_HTTP3;
         result->Http3Enabled = TRUE;
         result->DecisionReason = L"http3-only";
-    } else if (server->Http3Mode == -1) {
+    } else if (http3Mode == -1) {
         // Auto: prefer HTTP/3, but respect backoff cooldown
         if (result->CanUseHttp3 && (server->Http3FallbackUntil == 0 || now >= server->Http3FallbackUntil)) {
             result->ProtocolMask = (WINHTTP_PROTOCOL_FLAG_HTTP2 | WINHTTP_PROTOCOL_FLAG_HTTP3);
@@ -2699,7 +2743,7 @@ static void DoH_ConfigureSecurityOptions(HINTERNET hRequest, DOH_SERVER* server)
 //   now        - Current tick count for backoff tracking
 //---------------------------------------------------------------------------
 
-static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server, 
+static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server, CHAR http3Mode,
     DOH_PROTOCOL_SELECTION* proto, BOOLEAN* result, DWORD* bytes_read, ULONGLONG now, DWORD* proto_used_out)
 {
     if (!hRequest || !__sys_WinHttpQueryOption || !server || !proto || !result || !bytes_read)
@@ -2722,7 +2766,7 @@ static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server,
         *proto_used_out = protoUsed;
 
     // Auto mode: detect silent fallback from HTTP/3 to HTTP/2
-    if (*result && server->Http3Mode == -1 && proto->Http3Enabled) {
+    if (*result && http3Mode == -1 && proto->Http3Enabled) {
         if ((protoUsed & WINHTTP_PROTOCOL_FLAG_HTTP3) != 0) {
             if (DNS_TraceFlag) {
                 WCHAR msg[256];
@@ -2748,7 +2792,7 @@ static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server,
     }
 
     // DoH3-only mode: treat HTTP/2/1.1 fallback as failure
-    if (*result && server->ProtocolMode == ENCRYPTED_DNS_MODE_DOH3 && server->Http3Mode == 1) {
+    if (*result && server->ProtocolMode == ENCRYPTED_DNS_MODE_DOH3 && http3Mode == 1) {
         if ((protoUsed & WINHTTP_PROTOCOL_FLAG_HTTP3) == 0) {
             if (DNS_TraceFlag) {
                 WCHAR msg[384];
@@ -2774,7 +2818,7 @@ static void DoH_ValidateProtocolUsed(HINTERNET hRequest, DOH_SERVER* server,
 
     // DoH2-only mode: treat HTTP/1.1 fallback as failure
     // Note: DoH (non-2) allows HTTP/1.1, so we must not fail those.
-    if (*result && server->ProtocolMode == ENCRYPTED_DNS_MODE_DOH2 && server->Http3Mode == 0 && proto->ProtocolMask == WINHTTP_PROTOCOL_FLAG_HTTP2) {
+    if (*result && server->ProtocolMode == ENCRYPTED_DNS_MODE_DOH2 && http3Mode == 0 && proto->ProtocolMask == WINHTTP_PROTOCOL_FLAG_HTTP2) {
         if ((protoUsed & WINHTTP_PROTOCOL_FLAG_HTTP2) == 0) {
             if (DNS_TraceFlag) {
                 WCHAR msg[384];
@@ -2857,7 +2901,7 @@ static void DoH_LogHttpError(HINTERNET request, const DOH_SERVER* server,
 // Returns: TRUE on success (HTTP 200 with valid response), FALSE on error
 //---------------------------------------------------------------------------
 
-static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt)
+static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, CHAR http3Mode, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt)
 {
     HINTERNET hConnect = NULL;
     HINTERNET hRequest = NULL;
@@ -2916,7 +2960,7 @@ static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, 
     ULONGLONG now = GetTickCount64();
     DOH_PROTOCOL_SELECTION protoSelect;
     
-    if (!DoH_SelectProtocolMode(server, now, &protoSelect)) {
+    if (!DoH_SelectProtocolMode(server, http3Mode, now, &protoSelect)) {
         LeaveCriticalSection(&g_DohLock);
         return FALSE;
     }
@@ -2934,7 +2978,7 @@ static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, 
         const WCHAR* modeName = EncryptedDns_GetModeName(server->ProtocolMode);
         const WCHAR* protoStr = DoH_GetHttpProtocolMaskString(protoSelect.ProtocolMask);
         WCHAR msg[320];
-        if (server->Http3Mode == -1 && server->Http3FallbackUntil > 0 && now < server->Http3FallbackUntil) {
+        if (http3Mode == -1 && server->Http3FallbackUntil > 0 && now < server->Http3FallbackUntil) {
             ULONG remaining = (ULONG)((server->Http3FallbackUntil - now) / 1000);
             Sbie_snwprintf(msg, 320, L"[EncDns] Protocol decision for %s:%d: mode=%s selected=%s (%s, cooldown %us)",
                 server->Host, server->Port, modeName, protoStr, protoSelect.DecisionReason, remaining);
@@ -2981,7 +3025,7 @@ static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, 
 
             // Windows 10 1903+ (build 18362): optionally disallow legacy protocol fallback.
             if (Dll_OsBuild >= 18362) {
-                BOOL requireModernProtocol = (server->Http3Mode != -1) ? TRUE : FALSE;
+                BOOL requireModernProtocol = (http3Mode != -1) ? TRUE : FALSE;
                 __sys_WinHttpSetOption(hRequest, WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED, &requireModernProtocol, sizeof(requireModernProtocol));
             }
 
@@ -3090,7 +3134,7 @@ static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, 
 
 cleanup:
     // Validate that the correct HTTP protocol was used and handle fallback detection
-    DoH_ValidateProtocolUsed(hRequest, server, &protoSelect, &result, bytes_read, now, &protoUsed);
+    DoH_ValidateProtocolUsed(hRequest, server, http3Mode, &protoSelect, &result, bytes_read, now, &protoUsed);
 
     if (result && protocol_used_out && protoUsed != 0xFFFFFFFF) {
         *protocol_used_out = EncDns_MapWinHttpProtoUsedToMode(protoUsed);
@@ -3103,7 +3147,7 @@ cleanup:
     DoH_ReleasePooledConnection(hConnect, !isPooled);
 
     // Track explicit HTTP/3 attempt failures (auto mode only).
-    if (!result && *attempt != ENCDNS_FORBIDDEN && server->Http3Mode == -1 && protoSelect.Http3Enabled) {
+    if (!result && *attempt != ENCDNS_FORBIDDEN && http3Mode == -1 && protoSelect.Http3Enabled) {
         DoH_MarkHttp3Failed(server, now);
     }
 
@@ -3330,12 +3374,7 @@ static BOOLEAN EncDns_TryProtocol(DOH_SERVER* server, ENCRYPTED_DNS_MODE mode,
                     Sbie_snwprintf(msg, 256, L"[EncDns] Trying DoH3 (WinHTTP) to %s:%d", server->Host, server->Port);
                     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
                 }
-                // Temporarily set Http3Mode to force HTTP/3
-                CHAR savedHttp3Mode = server->Http3Mode;
-                server->Http3Mode = 1;  // HTTP/3 only
-                BOOLEAN result = DoH_HttpRequest_WinHttp(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
-                server->Http3Mode = savedHttp3Mode;
-                return result;
+                return DoH_HttpRequest_WinHttp(server, 1, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
             } else {
                 // Pre-Windows 11: Try MsQuic-based HTTP/3 (DoQ with HTTP/3 framing)
                 // Note: This is a simplified approach - true HTTP/3 over MsQuic would need
@@ -3356,13 +3395,7 @@ static BOOLEAN EncDns_TryProtocol(DOH_SERVER* server, ENCRYPTED_DNS_MODE mode,
                 Sbie_snwprintf(msg, 256, L"[EncDns] Trying DoH2 to %s:%d", server->Host, server->Port);
                 SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
             }
-            {
-                CHAR savedHttp3Mode = server->Http3Mode;
-                server->Http3Mode = 0;  // HTTP/2 only
-                BOOLEAN result = DoH_HttpRequest_WinHttp(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
-                server->Http3Mode = savedHttp3Mode;
-                return result;
-            }
+            return DoH_HttpRequest_WinHttp(server, 0, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
             
         case ENCRYPTED_DNS_MODE_DOH:
             // DNS over HTTPS (HTTP/1.1 or HTTP/2, auto-negotiated)
@@ -3371,7 +3404,7 @@ static BOOLEAN EncDns_TryProtocol(DOH_SERVER* server, ENCRYPTED_DNS_MODE mode,
                 Sbie_snwprintf(msg, 256, L"[EncDns] Trying DoH to %s:%d", server->Host, server->Port);
                 SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
             }
-            return DoH_HttpRequest_WinHttp(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
+            return DoH_HttpRequest_WinHttp(server, server->Http3Mode, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, protocol_used_out, attempt);
             
         case ENCRYPTED_DNS_MODE_DOT:
             // DNS over TLS - not yet implemented
@@ -3528,13 +3561,6 @@ static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, U
 
                 if (protocol_used_out)
                     *protocol_used_out = used;
-                
-                if (DNS_DebugFlag) {
-                    WCHAR msg[256];
-                    Sbie_snwprintf(msg, 256, L"[EncDns] Success with %s for %s:%s", 
-                        EncryptedDns_GetModeName(tryMode), domain, DNS_GetTypeName(qtype));
-                    SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
-                }
                 return TRUE;
             }
             
@@ -3611,10 +3637,16 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
 
     // Try servers with failover
     while (attempts < max_attempts) {
+        now = GetTickCount64();
         server = EncDns_SelectServer(now, &visited);
         if (!server)
             break;
-
+        if (visited.refused && (DNS_TraceFlag || DNS_DebugFlag)) {
+            WCHAR msg[768];
+            Sbie_snwprintf(msg, ARRAYSIZE(msg), L"[EncDns] Failover after HTTP 403 for %s (%s): selected %s",
+                domain, DNS_GetTypeName(qtype), server->Host);
+            SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
+        }
         if (DNS_DebugFlag) {
             EnterCriticalSection(&g_DohConfigLock);
             ULONGLONG until = server->FailedUntil;
@@ -3641,11 +3673,15 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
         if (EncDns_RequestToServer(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, &used, &attempt)) {
             if (protocol_used_out)
                 *protocol_used_out = used;
-            // Clear failure state on success
-            if (server->FailedUntil > 0) {
-                EnterCriticalSection(&g_DohConfigLock);
-                server->FailedUntil = 0;
-                LeaveCriticalSection(&g_DohConfigLock);
+            EnterCriticalSection(&g_DohConfigLock);
+            server->FailedUntil = 0;
+            LeaveCriticalSection(&g_DohConfigLock);
+            if (DNS_DebugFlag) {
+                WCHAR msg[768];
+                Sbie_snwprintf(msg, ARRAYSIZE(msg), L"[EncDns] Success with %s for %s:%s via %s:%u",
+                    EncryptedDns_GetModeName(used), domain, DNS_GetTypeName(qtype), server->Host,
+                    (UINT)(used == ENCRYPTED_DNS_MODE_DOQ ? server->PortDoQ : server->Port));
+                SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
             }
             // Round-robin advancement already happened in EncDns_SelectServer
             return TRUE;
@@ -3665,7 +3701,7 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
         }
         // A pass skipped entirely due to protocol backoff cannot renew the cooldown.
         if (attempt == ENCDNS_ATTEMPTED)
-            DoH_MarkServerFailed(server, now);
+            DoH_MarkServerFailed(server, GetTickCount64());
         attempts++;
     }
 
@@ -3674,6 +3710,36 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
         EncryptedDns_HandleQueryError(DOH_ERROR_ALL_SERVERS_FAILED, NULL, domain, now);
 
     return FALSE;
+}
+
+// RFC 2308: use the smaller of the SOA TTL and MINIMUM. Without a usable
+// authority SOA, deliver the negative answer without retaining it.
+static ULONG EncDns_NegativeTtl(const BYTE* packet, int length, int offset, USHORT count, BOOLEAN* found)
+{
+    for (USHORT i = 0; i < count; ++i) {
+        USHORT type, rrclass, size;
+        ULONG ttl, minimum;
+        if (!DNS_WireSkipName(packet, length, &offset) ||
+            !DNS_WireReadU16(packet, length, offset, &type) ||
+            !DNS_WireReadU16(packet, length, offset + 2, &rrclass) ||
+            !DNS_WireReadU32(packet, length, offset + 4, &ttl) ||
+            !DNS_WireReadU16(packet, length, offset + 8, &size))
+            return 0;
+        offset += 10;
+        if (size > length - offset)
+            return 0;
+        int end = offset + size;
+        if (type == DNS_TYPE_SOA && rrclass == DNS_CLASS_IN) {
+            if (!DNS_WireSkipName(packet, end, &offset) ||
+                !DNS_WireSkipName(packet, end, &offset) || end - offset != 20 ||
+                !DNS_WireReadU32(packet, end, offset + 16, &minimum))
+                return 0;
+            *found = TRUE;
+            return ttl < minimum ? ttl : minimum;
+        }
+        offset = end;
+    }
+    return 0;
 }
 
 //---------------------------------------------------------------------------
@@ -3690,7 +3756,7 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
 // Returns: TRUE on successful parse, FALSE on error
 //---------------------------------------------------------------------------
 
-static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, const WCHAR* domain, DOH_RESULT* pResult)
+static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, const WCHAR* domain, USHORT qtype, DOH_RESULT* pResult, BOOLEAN* negative)
 {
     DNS_WIRE_HEADER* header;
     int offset;
@@ -3734,8 +3800,9 @@ static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, co
     rcode = flags & 0x000F;
     pResult->Status = (DNS_STATUS)rcode;
 
-    // If DNS error, return success but with no answers
-    if (rcode != 0) {
+    // A completed DNS exchange can still carry a transient resolver error.
+    if (rcode != 0 && rcode != DNS_RCODE_NXDOMAIN) {
+        pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
         pResult->Success = TRUE;
         pResult->AnswerCount = 0;
         
@@ -3751,11 +3818,8 @@ static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, co
     questionCount = _ntohs(header->Questions);
     answerCount = _ntohs(header->AnswerRRs);
 
-    if (answerCount == 0) {
-        pResult->Success = TRUE;
-        pResult->AnswerCount = 0;
-        return TRUE;
-    }
+    BOOLEAN hasRequestedType = FALSE;
+    ULONG aliasTtl = (ULONG)-1;
 
     // Skip question section
     offset = sizeof(DNS_WIRE_HEADER);
@@ -3806,6 +3870,16 @@ static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, co
         if (offset + rdlength > responseLen) {
             return FALSE;
         }
+
+        if (rclass == DNS_CLASS_IN && rtype == DNS_TYPE_CNAME && ttl < aliasTtl)
+            aliasTtl = ttl;
+        if (rcode == DNS_RCODE_NXDOMAIN) {
+            // NXDOMAIN may include a CNAME chain before the authority SOA.
+            offset += rdlength;
+            continue;
+        }
+        if (rclass == DNS_CLASS_IN && (rtype == qtype || qtype == DNS_TYPE_ANY))
+            hasRequestedType = TRUE;
 
         // Store minimum TTL
         if (i == 0 || ttl < pResult->TTL) {
@@ -3886,6 +3960,18 @@ static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, co
         offset += rdlength;
     }
 
+    if (rcode == DNS_RCODE_NXDOMAIN || (!hasRequestedType && i == answerCount)) {
+        BOOLEAN found = FALSE;
+        ULONG ttl = EncDns_NegativeTtl(response, responseLen, offset, _ntohs(header->AuthorityRRs), &found);
+        if (rcode == DNS_RCODE_NXDOMAIN || !answerCount || found) {
+            *negative = TRUE;
+            pResult->AnswerCount = 0;
+            pResult->TTL = ttl < aliasTtl ? ttl : aliasTtl;
+            pResult->CnameTarget[0] = L'\0';
+            pResult->Success = TRUE;
+            return TRUE;
+        }
+    }
     // If we only got CNAME records (no A/AAAA, no SOA), mark it for CNAME following
     if (pResult->AnswerCount == 0 && hasCname && !hasSoa && pResult->CnameTarget[0] != L'\0') {
         pResult->IsCnameOnly = TRUE;
@@ -4052,6 +4138,8 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     DOH_PENDING_QUERY* pending = NULL;
     BOOLEAN isQuerier = FALSE;  // TRUE if we're the thread making the HTTP request
     DWORD waitResult;
+    ULONG queryKey = EncDns_QueryKey(dnssec_ok, options);
+    BOOLEAN negative = FALSE;
 
     if (!domain || !pResult)
         return FALSE;
@@ -4067,7 +4155,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
         pResult->Status = 0;
         pResult->AnswerCount = 0;
         pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-        EncDns_CacheStore(domain, qtype, pResult, TRUE, FALSE);
+        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
         return TRUE;
     }
 
@@ -4081,7 +4169,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
             pResult->Status = 0;
             pResult->AnswerCount = 0;
             pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-            EncDns_CacheStore(domain, qtype, pResult, TRUE, FALSE);
+            EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
             return TRUE;
         }
     }
@@ -4100,7 +4188,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     EncDns_CheckBindAdapterRecovery();
 
     // Check cache BEFORE doing any pending query logic
-    if (EncDns_CacheLookup(domain, qtype, pResult))
+    if (EncDns_CacheLookup(domain, qtype, queryKey, TRUE, pResult))
         return TRUE;
 
     // While BindAdapter/BindAdapterIP is down, avoid attempting EncDns connections
@@ -4110,7 +4198,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
         pResult->Status = 0;
         pResult->AnswerCount = 0;
         pResult->TTL = ENCRYPTED_DNS_BIND_DOWN_TTL;
-        EncDns_CacheStore(domain, qtype, pResult, TRUE, TRUE);
+        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, TRUE, FALSE);
         return TRUE;
     }
 
@@ -4120,7 +4208,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     // If so, wait for it; otherwise create a new entry under the same lock
     // to prevent TOCTOU races between find and create.
     //
-    pending = EncDns_FindOrCreatePendingQuery(domain, qtype, &isQuerier);
+    pending = EncDns_FindOrCreatePendingQuery(domain, qtype, queryKey, &isQuerier);
     if (pending && !isQuerier) {
         // Another thread is already querying this domain - wait for it
         if (DNS_DebugFlag && !DNS_ShouldSuppressLogTagged(domain, DNS_ENCDNS_LOG_TAG)) {
@@ -4129,22 +4217,23 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
             SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
         }
 
-        // Wait for the query to complete (with timeout)
-        waitResult = WaitForSingleObject(pending->Event, DOH_HTTP_TIMEOUT_MS);
-        
-        // Decrement waiter count (may trigger cleanup)
-        EncDns_ReleaseWaiter(pending);
-
+        // Allow for queueing and sequential encrypted transport attempts.
+        const DWORD timeout = DOH_SEMAPHORE_TIMEOUT_MS + 2 * DOH_HTTP_TIMEOUT_MS + ENCRYPTED_DNS_QUIC_TIMEOUT_MS;
+        waitResult = WaitForSingleObject(pending->Event, timeout);
+        DWORD error = waitResult == WAIT_FAILED ? GetLastError() : 0;
         if (waitResult == WAIT_OBJECT_0) {
-            // Query completed - read from cache
-            if (EncDns_CacheLookup(domain, qtype, pResult)) {
-                return TRUE;
-            }
+            memcpy(pResult, pending->Result, sizeof(*pResult));
+            EncDns_ReleaseWaiter(pending);
+            return TRUE;
         }
-
-        // Timeout or cache miss - fall through to graceful failure.
-        // Do not create a shared negative-cache entry here because another
-        // thread may still complete the in-flight request successfully.
+        EncDns_ReleaseWaiter(pending);
+        if (DNS_DebugFlag || DNS_TraceFlag) {
+            WCHAR msg[512];
+            Sbie_snwprintf(msg, ARRAYSIZE(msg), L"[EncDns] Pending query %s for %s (%s), error=%lu",
+                waitResult == WAIT_TIMEOUT ? L"timed out" : L"wait failed", domain, DNS_GetTypeName(qtype), error);
+            SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
+        }
+        // The owner may still complete. Never cache a waiter's local failure.
         pResult->Success = TRUE;
         pResult->Status = 0;
         pResult->AnswerCount = 0;
@@ -4152,6 +4241,12 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
         return TRUE;
     }
 
+    // A previous owner may have finished between lookup and registration.
+    if (pending && EncDns_CacheLookup(domain, qtype, queryKey, FALSE, pResult)) {
+        EncDns_CompletePendingQuery(pending, pResult);
+        EncDns_ReleaseWaiter(pending);
+        return TRUE;
+    }
     //
     // Semaphore: Limit concurrent DoH requests to prevent server hammering.
     // Wait for semaphore slot before making HTTP request.
@@ -4170,9 +4265,9 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
             pResult->Status = 0;
             pResult->AnswerCount = 0;
             pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-            EncDns_CacheStore(domain, qtype, pResult, TRUE, FALSE);
+            EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
             if (pending) {
-                EncDns_CompletePendingQuery(pending);
+                EncDns_CompletePendingQuery(pending, pResult);
                 EncDns_ReleaseWaiter(pending);
             }
             return TRUE;
@@ -4197,9 +4292,9 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
         pResult->Status = 0;
         pResult->AnswerCount = 0;
         pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-        EncDns_CacheStore(domain, qtype, pResult, TRUE, FALSE);
+        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
         if (pending) {
-            EncDns_CompletePendingQuery(pending);
+            EncDns_CompletePendingQuery(pending, pResult);
             EncDns_ReleaseWaiter(pending);
         }
         return TRUE;
@@ -4208,7 +4303,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     pResult->ProtocolUsed = protocolUsed;
 
     // Parse binary DNS wire format response
-    if (!EncDns_ParseDnsResponse(response, (int)bytes_read, domain, pResult)) {
+    if (!EncDns_ParseDnsResponse(response, (int)bytes_read, domain, qtype, pResult, &negative)) {
         InterlockedDecrement(&g_DohActiveQueries);
         EncDns_SetInQuery(FALSE);
         if (g_DohQuerySemaphore) ReleaseSemaphore(g_DohQuerySemaphore, 1, NULL);
@@ -4216,9 +4311,9 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
         pResult->Status = 0;
         pResult->AnswerCount = 0;
         pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-        EncDns_CacheStore(domain, qtype, pResult, TRUE, FALSE);
+        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
         if (pending) {
-            EncDns_CompletePendingQuery(pending);
+            EncDns_CompletePendingQuery(pending, pResult);
             EncDns_ReleaseWaiter(pending);
         }
         return TRUE;
@@ -4227,13 +4322,13 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     InterlockedDecrement(&g_DohActiveQueries);
     EncDns_SetInQuery(FALSE);
 
-    // Cache the result so waiters can read it
-    EncDns_CacheStore(domain, qtype, pResult, FALSE, FALSE);
+    // Keep DNS errors distinct from transport failures and authoritative negatives.
+    EncDns_CacheStore(domain, qtype, queryKey, pResult, pResult->Status != 0 && !negative, FALSE, negative);
 
     // Release semaphore and signal pending waiters
     if (g_DohQuerySemaphore) ReleaseSemaphore(g_DohQuerySemaphore, 1, NULL);
     if (pending) {
-        EncDns_CompletePendingQuery(pending);
+        EncDns_CompletePendingQuery(pending, pResult);
         EncDns_ReleaseWaiter(pending);
     }
 

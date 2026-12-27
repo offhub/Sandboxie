@@ -714,7 +714,7 @@ PDNSAPI_DNS_RECORD DNSAPI_BuildDnsRecordList(
         pRecord->Flags.S.Section = DNSREC_ANSWER;
         pRecord->Flags.S.CharSet = CharSet;
 
-        pRecord->dwTtl = 300;
+        pRecord->dwTtl = pDohResult ? pDohResult->TTL : 300;
         pRecord->dwReserved = 0x53424945;
         pRecord->pNext = NULL;
 

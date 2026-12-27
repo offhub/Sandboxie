@@ -431,7 +431,7 @@ static BOOLEAN Socket_TryHandleIpLiteralDnsQuery(
         edns_len > 0 ? edns_buffer : NULL,
         edns_len,
         NULL,
-        NULL);
+        NULL, 300);
 
     // Free temporary IP list
     IP_ENTRY* pFree = (IP_ENTRY*)List_Head(&ip_list);
@@ -486,7 +486,7 @@ static BOOLEAN Socket_BlockInvalidDomain(
         edns_len > 0 ? edns_buffer : NULL,
         edns_len,
         NULL,
-        NULL);
+        NULL, 300);
 
     if (response_len <= 0) {
         if (dns_payload_len >= (int)sizeof(DNS_WIRE_HEADER)) {
@@ -649,7 +649,8 @@ _FX int Socket_BuildDnsResponse(
     const BYTE*    edns_record,
     int            edns_record_len,
     const WCHAR*   cname_owner,
-    const WCHAR*   cname_target);
+    const WCHAR*   cname_target,
+    ULONG          ttl);
 
 static BOOLEAN Socket_HasFakeResponse(SOCKET s);
 
@@ -1054,7 +1055,7 @@ static int Socket_HandleDnsQuery(
         response, response_size, qtype, type_filter, domain,
         edns_len > 0 ? edns_buffer : NULL, edns_len,
         NULL,
-        NULL);
+        NULL, 300);
     
     // Handle errors
     if (response_len < 0 && DNS_TraceFlag) {
@@ -1170,7 +1171,7 @@ static int Socket_BuildDoHResponse(
             // Return NXDOMAIN response (domain doesn't exist)
             int response_len = Socket_BuildDnsResponse(
                 query, query_len, NULL, TRUE, response, response_size, qtype, NULL, domain,
-                edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL);
+                edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL, 300);
             if (response_len > 0 && DNS_TraceFlag) {
                 WCHAR msg[256];
                 Sbie_snwprintf(msg, 256, L"Raw DNS EncDns: Query failed for %s - returning NXDOMAIN (no fallback)", domain);
@@ -1186,13 +1187,27 @@ static int Socket_BuildDoHResponse(
         if (EncryptedDns_IsEnabled()) {
             return Socket_BuildDnsResponse(
                 query, query_len, NULL, TRUE, response, response_size, qtype, NULL, domain,
-                edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL);
+                edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL, 300);
         }
         return 0;  // Encrypted DNS disabled - passthrough
     }
     
-    // For non-A/AAAA types (MX, TXT, CNAME, SRV, etc.), use raw wire format response
-    // This ensures all DNS record types work through encrypted DNS
+    if (doh_result.RawResponseLen > (DWORD)response_size &&
+            (doh_result.Status || do_flag || (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA))) {
+        // A raw reply that cannot fit must not become a successful empty answer.
+        int end = sizeof(DNS_WIRE_HEADER);
+        BOOLEAN includeQuestion = DNS_WireSkipName(query, query_len, &end) &&
+            end + 4 <= query_len && end + 4 <= response_size;
+        int length = includeQuestion ? end + 4 : (int)sizeof(DNS_WIRE_HEADER);
+        memcpy(response, query, length);
+        DNS_WIRE_HEADER* header = (DNS_WIRE_HEADER*)response;
+        header->Flags = _htons(DNS_FLAG_QR_RESPONSE | DNS_FLAG_RA | DNS_FLAG_TC |
+            (_ntohs(header->Flags) & (DNS_FLAG_RD | DNS_FLAG_CD)) | (doh_result.Status & DNS_FLAG_RCODE_MASK));
+        header->Questions = _htons(includeQuestion ? 1 : 0);
+        header->AnswerRRs = header->AuthorityRRs = header->AdditionalRRs = 0;
+        return length;
+    }
+
     if (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA) {
         if (doh_result.RawResponseLen > 0 && (int)doh_result.RawResponseLen <= response_size) {
             // Copy raw DNS response directly (already in wire format)
@@ -1230,11 +1245,11 @@ static int Socket_BuildDoHResponse(
         List_Init(&empty_list);
         return Socket_BuildDnsResponse(
             query, query_len, &empty_list, FALSE, response, response_size, qtype, NULL, domain,
-            edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL);
+            edns_len > 0 ? edns_buffer : NULL, edns_len, NULL, NULL, 300);
     }
     
-    // If the caller requested DNSSEC, prefer the raw response when available.
-    if (do_flag && doh_result.RawResponseLen > 0 && (int)doh_result.RawResponseLen <= response_size) {
+    // Keep DNSSEC data and resolver error responses intact.
+    if ((do_flag || doh_result.Status != 0) && doh_result.RawResponseLen > 0 && (int)doh_result.RawResponseLen <= response_size) {
         memcpy(response, doh_result.RawResponse, doh_result.RawResponseLen);
 
         if (query && query_len >= (int)sizeof(DNS_WIRE_HEADER) &&
@@ -1275,7 +1290,8 @@ static int Socket_BuildDoHResponse(
         query, query_len, &ip_list, FALSE, response, response_size, qtype, NULL, rebind_domain,
         edns_len > 0 ? edns_buffer : NULL, edns_len,
         (doh_result.HasCname && doh_result.CnameOwner[0] != L'\0') ? doh_result.CnameOwner : NULL,
-        (doh_result.HasCname && doh_result.CnameTarget[0] != L'\0') ? doh_result.CnameTarget : NULL);
+        (doh_result.HasCname && doh_result.CnameTarget[0] != L'\0') ? doh_result.CnameTarget : NULL,
+        doh_result.TTL);
     
     // Free the IP list
     IP_ENTRY* entry = (IP_ENTRY*)List_Head(&ip_list);
@@ -3314,7 +3330,8 @@ _FX int Socket_BuildDnsResponse(
     const BYTE*    edns_record,
     int            edns_record_len,
     const WCHAR*   cname_owner,
-    const WCHAR*   cname_target)
+    const WCHAR*   cname_target,
+    ULONG          ttl)
 {
     if (!query || !response || query_len < sizeof(DNS_WIRE_HEADER) || response_size < 512)
         return -1;
@@ -3487,7 +3504,7 @@ _FX int Socket_BuildDnsResponse(
                 rr->name = _htons(0xC00C);
                 rr->type = _htons(DNS_TYPE_CNAME);
                 rr->rr_class = _htons(1);
-                rr->ttl = _htonl(300);
+                rr->ttl = _htonl(ttl);
                 rr->rdlength = _htons((USHORT)cname_rdata_len);
                 cname_target_ptr = (USHORT)(0xC000 | (offset + (int)sizeof(DNS_RR)));
                 offset += sizeof(DNS_RR) + cname_rdata_len;
@@ -3554,7 +3571,7 @@ _FX int Socket_BuildDnsResponse(
             rr->name = _htons(cname_target_ptr ? cname_target_ptr : 0xC00C);
             rr->type = _htons(record_type);  // Use actual record type (A or AAAA), not query type
             rr->rr_class = _htons(1);  // IN (Internet)
-            rr->ttl = _htonl(300);     // 5 minutes TTL
+            rr->ttl = _htonl(ttl);
             rr->rdlength = _htons(rdata_len);
             
             offset += sizeof(DNS_RR);

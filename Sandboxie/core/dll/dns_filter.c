@@ -361,7 +361,8 @@ int Socket_BuildDnsResponse(
     const BYTE*    edns_record,
     int            edns_record_len,
     const WCHAR*   cname_owner,
-    const WCHAR*   cname_target);
+    const WCHAR*   cname_target,
+    ULONG          ttl);
 
 // Initialization functions
 BOOLEAN DNSAPI_Init(HMODULE module);
@@ -3345,6 +3346,16 @@ static BOOLEAN DNSAPI_FilterDnsQuery(
     return TRUE;
 }
 
+// The encrypted backend stores the wire RCODE even when the exchange succeeded.
+static DNS_STATUS DNSAPI_EncryptedStatus(const DOH_RESULT* result)
+{
+    if (!result->Status)
+        return ERROR_SUCCESS;
+    if (result->Status >= DNS_RCODE_FORMERR && result->Status <= DNS_RCODE_NOTZONE)
+        return DNS_ERROR_RESPONSE_CODES_BASE + result->Status;
+    return DNS_ERROR_RCODE_SERVER_FAILURE;
+}
+
 //---------------------------------------------------------------------------
 // DNSAPI_DnsQuery_NarrowCommon
 //
@@ -3478,7 +3489,7 @@ passthrough_narrow:
                         encdns_ok = DNS_TryDoHQuery(wName, wType, &doh_list, &encdns_result);
                     }
 
-                    if (encdns_ok) {
+                    if (encdns_ok && !encdns_result.Status) {
                         if (!exclude_enc_passthrough) {
                             PDNS_RECORD pDnssecRecords = DNSAPI_TryExtractRawIfRequested(
                                 wName, dnssec_requested,
@@ -3537,15 +3548,18 @@ passthrough_narrow:
                         DNS_FreeIPEntryList(&doh_list);
                     }
 
-                    // EncDns query failed - return error instead of fallback
+                    DNS_STATUS failure = DNSAPI_EncryptedStatus(&encdns_result);
+                    if (!failure)
+                        failure = encdns_result.RawResponseLen && !encdns_result.AnswerCount
+                            ? DNS_INFO_NO_RECORDS : DNS_ERROR_RCODE_NAME_ERROR;
                     {
                         WCHAR sourceTag[64];
                         DNS_FormatEncDnsSourceTag(sourceTag, ARRAYSIZE(sourceTag), apiName, encdns_result.ProtocolUsed);
                         DNS_LogDnsQueryResultWithReason(sourceTag, wName, wType,
-                                                       DNS_ERROR_RCODE_NAME_ERROR, NULL, passthroughReason);
+                                                       failure, NULL, passthroughReason);
                     }
                     *ppQueryResults = NULL;
-                    return DNS_ERROR_RCODE_NAME_ERROR;
+                    return failure;
                 }
 
                 // For non-A/AAAA queries (MX, TXT, SRV, etc.), query encrypted DNS and parse raw response
@@ -3558,7 +3572,7 @@ passthrough_narrow:
                             encdns_result.HasCname, encdns_result.CnameTarget);
                     }
 
-                    if (encdns_result.RawResponseLen > 0 && __sys_DnsExtractRecordsFromMessage_W && encdns_result.Success) {
+                    if (!encdns_result.Status && encdns_result.RawResponseLen > 0 && __sys_DnsExtractRecordsFromMessage_W && encdns_result.Success) {
                         // DnsExtractRecordsFromMessage_W expects HOST byte order, but DoH/DoQ returns NETWORK byte order
                         DNS_FlipHeaderToHost(encdns_result.RawResponse, encdns_result.RawResponseLen);
 
@@ -3634,7 +3648,7 @@ passthrough_narrow:
                         }
                     }
 
-                    DNS_STATUS returnStatus = encdns_result.Status ? encdns_result.Status : DNS_INFO_NO_RECORDS;
+                    DNS_STATUS returnStatus = encdns_result.Status ? DNSAPI_EncryptedStatus(&encdns_result) : DNS_INFO_NO_RECORDS;
                     {
                         WCHAR sourceTag[64];
                         DNS_FormatEncDnsSourceTag(sourceTag, ARRAYSIZE(sourceTag), apiName, encdns_result.ProtocolUsed);
@@ -3716,7 +3730,7 @@ static DNS_STATUS DNSAPI_ExecuteDnsQueryWEncDnsPath(
             encdns_ok = DNS_TryDoHQuery(pszName, wType, &doh_list, &encdns_result);
         }
 
-        if (encdns_ok) {
+        if (encdns_ok && !encdns_result.Status) {
             if (!exclude_enc_passthrough) {
                 PDNS_RECORD pDnssecRecords = DNSAPI_TryExtractRawIfRequested(
                     pszName, dnssec_requested,
@@ -3767,15 +3781,19 @@ static DNS_STATUS DNSAPI_ExecuteDnsQueryWEncDnsPath(
             DNS_FreeIPEntryList(&doh_list);
         }
 
+        DNS_STATUS failure = DNSAPI_EncryptedStatus(&encdns_result);
+        if (!failure)
+            failure = encdns_result.RawResponseLen && !encdns_result.AnswerCount
+                ? DNS_INFO_NO_RECORDS : DNS_ERROR_RCODE_NAME_ERROR;
         DNS_LogDnsQueryWEncDnsResultWithReason(
             pszName,
             wType,
             encdns_result.ProtocolUsed,
-            DNS_ERROR_RCODE_NAME_ERROR,
+            failure,
             NULL,
             passthroughReason);
         *ppQueryResults = NULL;
-        return DNS_ERROR_RCODE_NAME_ERROR;
+        return failure;
     }
 
     DOH_RESULT encdns_result;
@@ -3784,7 +3802,7 @@ static DNS_STATUS DNSAPI_ExecuteDnsQueryWEncDnsPath(
         DNS_LogDnsQueryWEncDnsRawSummary(encdns_result.RawResponseLen, encdns_result.Success,
             encdns_result.Status, encdns_result.HasCname, encdns_result.CnameTarget);
 
-        if (encdns_result.RawResponseLen > 0 && __sys_DnsExtractRecordsFromMessage_W && encdns_result.Success) {
+        if (!encdns_result.Status && encdns_result.RawResponseLen > 0 && __sys_DnsExtractRecordsFromMessage_W && encdns_result.Success) {
             DNS_FlipHeaderToHost(encdns_result.RawResponse, encdns_result.RawResponseLen);
 
             PDNS_RECORD pRecords = NULL;
@@ -3847,7 +3865,7 @@ static DNS_STATUS DNSAPI_ExecuteDnsQueryWEncDnsPath(
             }
         }
 
-        DNS_STATUS returnStatus = encdns_result.Status ? encdns_result.Status : DNS_INFO_NO_RECORDS;
+        DNS_STATUS returnStatus = encdns_result.Status ? DNSAPI_EncryptedStatus(&encdns_result) : DNS_INFO_NO_RECORDS;
         DNS_LogDnsQueryWEncDnsResultWithReason(
             pszName,
             wType,
@@ -4173,12 +4191,20 @@ static BOOLEAN DNSAPI_TryDoHForQueryEx(
             encdns_ok = DNS_TryDoHQuery(pszName, wType, &doh_list, &encdns_result);
         }
 
-        if (!encdns_ok) {
-            return FALSE;
-        }
-
         if (protocolUsedOut)
             *protocolUsedOut = encdns_result.ProtocolUsed;
+
+        if (encdns_result.Status) {
+            if (!pQueryResults->Version)
+                pQueryResults->Version = DNS_QUERY_RESULTS_VERSION1;
+            pQueryResults->QueryOptions = queryOptions;
+            pQueryResults->pQueryRecords = NULL;
+            pQueryResults->Reserved = NULL;
+            pQueryResults->QueryStatus = DNSAPI_EncryptedStatus(&encdns_result);
+            return TRUE;
+        }
+        if (!encdns_ok)
+            return FALSE;
 
         if (dnssec_requested) {
             PDNS_RECORD pDnssecRecords = DNSAPI_TryExtractRawIfRequested(
@@ -4246,13 +4272,13 @@ static BOOLEAN DNSAPI_TryDoHForQueryEx(
         *protocolUsedOut = encdns_result.ProtocolUsed;
 
     // Check for DNS error status
-    if (!encdns_result.Success) {
+    if (!encdns_result.Success || encdns_result.Status) {
         if (pQueryResults->Version == 0)
             pQueryResults->Version = DNS_QUERY_RESULTS_VERSION1;
         pQueryResults->QueryOptions = queryOptions;
         pQueryResults->pQueryRecords = NULL;
         pQueryResults->Reserved = NULL;
-        pQueryResults->QueryStatus = encdns_result.Status ? encdns_result.Status : DNS_ERROR_RCODE_NAME_ERROR;
+        pQueryResults->QueryStatus = encdns_result.Status ? DNSAPI_EncryptedStatus(&encdns_result) : DNS_ERROR_RCODE_NAME_ERROR;
         return TRUE;
     }
 
@@ -4303,7 +4329,7 @@ static BOOLEAN DNSAPI_TryDoHForQueryEx(
         pQueryResults->QueryOptions = queryOptions;
         pQueryResults->pQueryRecords = NULL;
         pQueryResults->Reserved = NULL;
-        pQueryResults->QueryStatus = encdns_result.Status;
+        pQueryResults->QueryStatus = 0;
         return TRUE;
     }
 
@@ -4313,7 +4339,7 @@ static BOOLEAN DNSAPI_TryDoHForQueryEx(
     pQueryResults->QueryOptions = queryOptions;
     pQueryResults->pQueryRecords = NULL;
     pQueryResults->Reserved = NULL;
-    pQueryResults->QueryStatus = encdns_result.Status ? encdns_result.Status : DNS_INFO_NO_RECORDS;
+    pQueryResults->QueryStatus = DNS_INFO_NO_RECORDS;
     return TRUE;
 }
 
@@ -4671,8 +4697,11 @@ static BOOLEAN DNSAPI_ExecuteQueryExEncryptedPath(
             DNS_Rebind_SanitizeDnsRecordList(queryName, (PDNS_RECORD*)&pQueryResults->pQueryRecords);
         }
 
-        DNS_LogQueryExEncDnsSuccess(queryName, queryType, protocolUsed, pQueryResults);
-        *pStatusOut = 0;
+        *pStatusOut = pQueryResults->QueryStatus;
+        if (*pStatusOut)
+            DNS_LogQueryExEncDnsFailure(queryName, queryType, protocolUsed, *pStatusOut);
+        else
+            DNS_LogQueryExEncDnsSuccess(queryName, queryType, protocolUsed, pQueryResults);
         return TRUE;
     }
 
@@ -5087,7 +5116,7 @@ static int DNSAPI_BuildDnsQueryRawFilteredResponse(
         edns_len > 0 ? edns_buffer : NULL,
         edns_len,
         NULL,
-        NULL);
+        NULL, 300);
 
     if (pAnswerCountOut)
         *pAnswerCountOut = (response_len >= 8) ? _ntohs(*(USHORT*)(response + 6)) : 0;
@@ -5165,13 +5194,14 @@ static DNS_STATUS DNSAPI_CompleteDnsQueryRawNoDataResponse(
 // DNSAPI_TryDoHForDnsQueryRaw
 //
 // Attempt to satisfy a DnsQueryRaw request via EncryptedDnsServer (DoH).
-// Returns TRUE if the request was completed via callback.
+// Once encrypted handling starts, completion errors must not trigger system DNS.
 //---------------------------------------------------------------------------
 
 static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
     PDNS_QUERY_RAW_REQUEST pQueryRequest,
     const WCHAR* domain,
-    USHORT qtype)
+    USHORT qtype,
+    DNS_STATUS* completionStatus)
 {
     if (!pQueryRequest || !domain || !*domain)
         return FALSE;
@@ -5236,34 +5266,31 @@ static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
 
     DNS_LogDnsQueryRawEncDnsQueryResult(domain, doh_ok, encdns_result.ProtocolUsed);
 
-    BYTE response[4096];
+    // QueryEx returns a private copy, including on cache hits and shared queries.
+    BYTE* response = encdns_result.RawResponse;
+    const int capacity = sizeof(encdns_result.RawResponse);
     int response_len = 0;
     DNS_STATUS status = 0;
 
     if (doh_ok && encdns_result.Success) {
-        // If the caller requested DNSSEC, prefer the raw response to preserve RRSIG/OPT.
-        if (do_flag && encdns_result.RawResponseLen > 0 && encdns_result.RawResponseLen <= sizeof(response)) {
-            memcpy(response, encdns_result.RawResponse, encdns_result.RawResponseLen);
+        status = DNSAPI_EncryptedStatus(&encdns_result);
+        if ((do_flag || status || (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA)) &&
+                encdns_result.RawResponseLen >= sizeof(DNS_WIRE_HEADER)) {
+            if (encdns_result.RawResponseLen > sizeof(encdns_result.RawResponse)) {
+                *completionStatus = ERROR_INSUFFICIENT_BUFFER;
+                return TRUE;
+            }
             response_len = (int)encdns_result.RawResponseLen;
+            if (queryLen >= (int)sizeof(DNS_WIRE_HEADER))
+                ((DNS_WIRE_HEADER*)response)->TransactionID = ((const DNS_WIRE_HEADER*)queryPtr)->TransactionID;
 
-            if (queryLen >= (int)sizeof(DNS_WIRE_HEADER)) {
-                ((DNS_WIRE_HEADER*)response)->TransactionID = ((DNS_WIRE_HEADER*)queryPtr)->TransactionID;
+            if (do_flag || status) {
+                ULONG filteredA = 0, filteredAAAA = 0;
+                DNS_Rebind_SanitizeDnsWireResponseKeepLengthNodata(
+                    response, response_len, domain, FALSE, &filteredA, &filteredAAAA);
             }
-
-            ULONG filteredA = 0, filteredAAAA = 0;
-            DNS_Rebind_SanitizeDnsWireResponseKeepLengthNodata(
-                response, response_len, domain, FALSE, &filteredA, &filteredAAAA);
-
             DNS_LogDnsQueryRawEncDnsRawResponseUsed(domain, qtype, response_len);
-        } else if (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA) {
-            if (encdns_result.RawResponseLen > 0 && encdns_result.RawResponseLen <= sizeof(response)) {
-                // Copy raw DNS response directly (already in wire format)
-                memcpy(response, encdns_result.RawResponse, encdns_result.RawResponseLen);
-                response_len = (int)encdns_result.RawResponseLen;
-
-                DNS_LogDnsQueryRawEncDnsRawResponseUsed(domain, qtype, response_len);
-            }
-        } else {
+        } else if (qtype == DNS_TYPE_A || qtype == DNS_TYPE_AAAA) {
             // For A/AAAA types, build IP list from encdns_result and use Socket_BuildDnsResponse
             LIST doh_list;
             List_Init(&doh_list);
@@ -5287,19 +5314,18 @@ static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
                 &doh_list,
                 FALSE,
                 response,
-                sizeof(response),
+                capacity,
                 qtype,
                 NULL,
                 rebind_domain,
                 edns_len > 0 ? edns_buffer : NULL,
                 edns_len,
                 NULL,
-                NULL);
+                NULL, encdns_result.TTL);
                 
             // Free the temporary IP list
             DNS_FreeIPEntryList(&doh_list);
         }
-        status = 0;
     }
 
     if (response_len <= 0) {
@@ -5307,7 +5333,7 @@ static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
         if (queryLen < 12)
             return FALSE;
 
-        int copyLen = (queryLen < (int)sizeof(response)) ? queryLen : (int)sizeof(response);
+        int copyLen = queryLen < capacity ? queryLen : capacity;
         memcpy(response, queryPtr, copyLen);
 
         // Set response flags to NXDOMAIN (0x8183)
@@ -5327,6 +5353,10 @@ static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
 
         DNS_LogDnsQueryRawEncDnsBlocked(domain, qtype,
             encdns_result.ProtocolUsed, L"EncDns failed (no fallback)");
+    } else if (status) {
+        WCHAR sourceTag[64];
+        DNS_FormatEncDnsSourceTag(sourceTag, ARRAYSIZE(sourceTag), L"DnsQueryRaw", encdns_result.ProtocolUsed);
+        DNS_LogDnsQueryResultWithReason(sourceTag, domain, qtype, status, NULL, DNS_PASSTHROUGH_NO_MATCH);
     } else {
         USHORT answer_count = 0;
         if (response_len >= 8) {
@@ -5358,7 +5388,10 @@ static BOOLEAN DNSAPI_TryDoHForDnsQueryRaw(
         }
     }
 
-    return (DNSAPI_CompleteDnsQueryRaw(pQueryRequest, response, response_len, status) == DNS_REQUEST_PENDING);
+    *completionStatus = DNSAPI_CompleteDnsQueryRaw(pQueryRequest, response, response_len, status);
+    if (!*completionStatus)
+        *completionStatus = ERROR_NOT_ENOUGH_MEMORY;
+    return TRUE;
 }
 
 static DNSAPI_RAW_PASSTHROUGH_CONTEXT* DNSAPI_PrepareRawPassthroughCallbackContext(
@@ -5396,8 +5429,9 @@ static DNS_STATUS DNSAPI_PassthroughDnsQueryRawWithReason(
     DNS_PASSTHROUGH_REASON reason,
     BOOLEAN tryEncryptedFirst)
 {
-    if (tryEncryptedFirst && DNSAPI_TryDoHForDnsQueryRaw(pQueryRequest, domain, qtype))
-        return DNS_REQUEST_PENDING;
+    DNS_STATUS encryptedStatus;
+    if (tryEncryptedFirst && DNSAPI_TryDoHForDnsQueryRaw(pQueryRequest, domain, qtype, &encryptedStatus))
+        return encryptedStatus;
 
     if (!pQueryRequest)
         return __sys_DnsQueryRaw(pQueryRequest, pCancelHandle);
@@ -5630,8 +5664,9 @@ _FX DNS_STATUS WINAPI DNSAPI_DnsQueryRaw(
     }
 
     // No filter match - passthrough
-    if (DNSAPI_TryDoHForDnsQueryRaw(pQueryRequest, domain, qtype))
-        return DNS_REQUEST_PENDING;
+    DNS_STATUS encryptedStatus;
+    if (DNSAPI_TryDoHForDnsQueryRaw(pQueryRequest, domain, qtype, &encryptedStatus))
+        return encryptedStatus;
 
     DNS_LogSimple(L"DnsQueryRaw Passthrough", domain, qtype, NULL);
 

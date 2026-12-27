@@ -107,7 +107,8 @@ int Socket_BuildDnsResponse(
     const BYTE*    edns_record,
     int            edns_record_len,
     const WCHAR*   cname_owner,
-    const WCHAR*   cname_target);
+    const WCHAR*   cname_target,
+    ULONG          ttl);
 
 // WSARecvMsg interception for Cygwin UDP recv support
 // Called by WSA_WSAIoctl in net.c when WSARecvMsg extension is requested
