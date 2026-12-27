@@ -418,7 +418,13 @@ static BOOLEAN EncDns_ParseDnsResponse(const BYTE* response, int responseLen, co
 static BOOLEAN DoH_ParseJsonResponse(const WCHAR* json, DOH_RESULT* pResult);
 static BOOLEAN EncDns_CacheLookup(const WCHAR* domain, USHORT qtype, DOH_RESULT* pResult);
 static void EncDns_CacheStore(const WCHAR* domain, USHORT qtype, const DOH_RESULT* pResult, BOOLEAN is_failure, BOOLEAN is_bind_failure);
-static DOH_SERVER* EncDns_SelectServer(ULONGLONG now);
+
+typedef struct _ENCDNS_VISITED {
+    BOOLEAN tried[DOH_MAX_CONFIG_LINES][DOH_MAX_SERVERS_PER_LINE];
+    BOOLEAN refused;
+} ENCDNS_VISITED;
+
+static DOH_SERVER* EncDns_SelectServer(ULONGLONG now, ENCDNS_VISITED* visited);
 
 static void EncDns_CachePurgeFailures(BOOLEAN only_bind_failures);
 static void EncDns_ResetAllServerFailures(void);
@@ -1965,11 +1971,26 @@ _FX BOOLEAN DoH_IsQueryActive(void)
     return FALSE;
 }
 
+static BOOLEAN EncDns_SameEndpoint(const DOH_SERVER* a, const DOH_SERVER* b)
+{
+    if (a->Port != b->Port || wcscmp(a->Path, b->Path))
+        return FALSE;
+    if (!_wcsicmp(a->Host, b->Host))
+        return TRUE;
+
+    // Compressed and expanded IPv6 literals can name the same resolver.
+    IP_ADDRESS left = {0}, right = {0};
+    USHORT leftType, rightType;
+    return NetFw_ParseIpLiteral(a->Host, &left, &leftType) &&
+        NetFw_ParseIpLiteral(b->Host, &right, &rightType) &&
+        leftType == rightType && !memcmp(left.Data, right.Data, sizeof(left.Data));
+}
+
 //---------------------------------------------------------------------------
 // EncDns_SelectServer - Select a server using round-robin with failure awareness
 //---------------------------------------------------------------------------
 
-static DOH_SERVER* EncDns_SelectServer(ULONGLONG now)
+static DOH_SERVER* EncDns_SelectServer(ULONGLONG now, ENCDNS_VISITED* visited)
 {
     ULONG start_line, start_server;
     ULONG attempts = 0;
@@ -2003,9 +2024,13 @@ static DOH_SERVER* EncDns_SelectServer(ULONGLONG now)
             for (ULONG s = 0; s < line->ServerCount; s++) {
                 ULONG server_idx = (start_server + s) % line->ServerCount;
                 DOH_SERVER* server = &line->Servers[server_idx];
-                
-                // Check if server is in cooldown
+                // Round-robin cursors are shared, but retries belong to this lookup.
+                if (visited->tried[current_line_idx][server_idx]) {
+                    attempts++;
+                    continue;
+                }
                 if (server->FailedUntil == 0 || now >= server->FailedUntil) {
+                    visited->tried[current_line_idx][server_idx] = TRUE;
                     // Update within-line round-robin counter
                     line->CurrentServer = (server_idx + 1) % line->ServerCount;
                     // Advance to next config line for next query (round-robin across lines)
@@ -2028,8 +2053,9 @@ static DOH_SERVER* EncDns_SelectServer(ULONGLONG now)
         g_DohCurrentConfigLine = current_line_idx;
     }
 
-    // All servers are in cooldown - return first one anyway (reset will happen on retry)
-    if (g_DohConfigLines[0].ServerCount > 0) {
+    // Keep the cooldown fallback for ordinary failures only.
+    if (!visited->refused && g_DohConfigLines[0].ServerCount > 0 && !visited->tried[0][0]) {
+        visited->tried[0][0] = TRUE;
         LeaveCriticalSection(&g_DohConfigLock);
         return &g_DohConfigLines[0].Servers[0];
     }
@@ -3010,7 +3036,7 @@ static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, const WCHAR* domain, 
         ULONGLONG errorNow = GetTickCount64();
         if (DNS_TraceFlag || DNS_DebugFlag)
             DoH_LogHttpError(hRequest, server, domain, qtype, status_code);
-        // A refusal applies to this query. Do not retry it or penalize other names.
+        // Stop this endpoint for this lookup without penalizing other names.
         if (status_code == 403)
             *attempt = ENCDNS_FORBIDDEN;
         else
@@ -3565,7 +3591,7 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
     ULONGLONG now = GetTickCount64();
     ULONG attempts = 0;
     ULONG max_attempts;
-    DOH_SERVER* first_server = NULL;
+    ENCDNS_VISITED visited = {0};
     DOH_SERVER* server;
 
     if (protocol_used_out)
@@ -3585,17 +3611,9 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
 
     // Try servers with failover
     while (attempts < max_attempts) {
-        server = EncDns_SelectServer(now);
+        server = EncDns_SelectServer(now, &visited);
         if (!server)
             break;
-
-        // Prevent infinite loop
-        if (first_server == NULL) {
-            first_server = server;
-        } else if (server == first_server && attempts > 0) {
-            // We've cycled back to the first server - all servers failed
-            break;
-        }
 
         if (DNS_DebugFlag) {
             EnterCriticalSection(&g_DohConfigLock);
@@ -3633,16 +3651,27 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
             return TRUE;
         }
 
-        if (attempt == ENCDNS_FORBIDDEN)
-            return FALSE;
+        if (attempt == ENCDNS_FORBIDDEN) {
+            // A duplicate endpoint under another protocol must not retry the refusal.
+            visited.refused = TRUE;
+            for (ULONG i = 0; i < g_DohConfigLineCount; ++i) {
+                const DOH_CONFIG_LINE* line = &g_DohConfigLines[i];
+                for (ULONG j = 0; j < line->ServerCount; ++j) {
+                    const DOH_SERVER* other = &line->Servers[j];
+                    if (EncDns_SameEndpoint(server, other))
+                        visited.tried[i][j] = TRUE;
+                }
+            }
+        }
         // A pass skipped entirely due to protocol backoff cannot renew the cooldown.
         if (attempt == ENCDNS_ATTEMPTED)
             DoH_MarkServerFailed(server, now);
         attempts++;
     }
 
-    // All servers failed
-    EncryptedDns_HandleQueryError(DOH_ERROR_ALL_SERVERS_FAILED, NULL, domain, now);
+    // A refusal was already logged and does not mean the resolver is down.
+    if (!visited.refused)
+        EncryptedDns_HandleQueryError(DOH_ERROR_ALL_SERVERS_FAILED, NULL, domain, now);
 
     return FALSE;
 }
