@@ -55,6 +55,7 @@ public:
 	NTSTATUS RemoveSection(const WCHAR* section);
 
     NTSTATUS SaveIni(const WCHAR* IniPath);
+    NTSTATUS SaveIniToHandle(HANDLE hFile);
 
 protected:
     void InitComment();

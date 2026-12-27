@@ -1230,9 +1230,20 @@ QString COptionsWindow::ReadTextSafe(const QString& Name, const QString& Default
 	return Default;
 }
 
-void COptionsWindow::SaveConfig()
+bool COptionsWindow::SaveConfig()
 {
 	bool UpdatePaths = false;
+	auto box = m_pBox.objectCast<CSandBoxPlus>();
+	const bool portable = box && box->IsPortable();
+	QList<bool*> pending;
+	for (bool* changed : { &m_GeneralChanged, &m_CopyRulesChanged, &m_GroupsChanged,
+			&m_ForcedChanged, &m_StopChanged, &m_StartChanged, &m_INetBlockChanged,
+			&m_NetFwRulesChanged, &m_DnsFilterChanged, &m_NetProxyChanged, &m_WineListsChanged,
+			&m_NetworkChanged, &m_AccessChanged, &m_RecoveryChanged, &m_AdvancedChanged,
+			&m_TemplatesChanged, &m_FoldersChanged }) {
+		if (*changed)
+			pending.append(changed);
+	}
 
 	m_pBox->SetRefreshOnChange(false);
 
@@ -1285,17 +1296,38 @@ void COptionsWindow::SaveConfig()
 
 		if (m_FoldersChanged)
 			SaveFolders();
+
+		m_pBox->SetRefreshOnChange(true);
+		SB_STATUS status;
+#ifdef _WIN32
+		if (!portable)
+			status = theAPI->CommitIniChangesEx();
+		else
+#endif
+			m_pBox->CommitIniChanges();
+		if (!status)
+			throw status;
 	}
 	catch (SB_STATUS Status)
 	{
-		theGUI->CheckResults(QList<SB_STATUS>() << Status, theGUI);
+		m_pBox->SetRefreshOnChange(true);
+#ifdef _WIN32
+		if (!portable) {
+			SB_STATUS cancel = theAPI->CancelIniChanges();
+			if (!cancel)
+				theGUI->CheckResults(QList<SB_STATUS>() << cancel, this);
+		}
+#endif
+		for (bool* changed : pending)
+			*changed = true;
+		ui.buttonBox->button(QDialogButtonBox::Apply)->setEnabled(true);
+		theGUI->CheckResults(QList<SB_STATUS>() << Status, this);
+		return false;
 	}
-
-	m_pBox->SetRefreshOnChange(true);
-	m_pBox->CommitIniChanges();
 
 	if (UpdatePaths)
 		TriggerPathReload();
+	return true;
 }
 
 static QString NormalizeFileRootPath(QString Value)
@@ -1379,7 +1411,8 @@ bool COptionsWindow::apply()
 			}
 		}
 
-		SaveConfig();
+		if (!SaveConfig())
+			return false;
 	}
 
 	LoadConfig();
@@ -1884,7 +1917,11 @@ bool COptionsWindow::SaveIniSection()
 	m_pBox->CommitIniChanges();*/
 
 	//m_pBox->GetAPI()->SbieIniSet(m_pBox->GetName(), "", ui.txtIniSection->toPlainText());
-	m_pBox->SbieIniSet(m_pBox->GetName(), "", Section);
+	SB_STATUS status = m_pBox->SbieIniSet(m_pBox->GetName(), "", Section);
+	if (!status) {
+		theGUI->CheckResults(QList<SB_STATUS>() << status, this);
+		return false;
+	}
 
 	//LoadIniSection();
 	return true;

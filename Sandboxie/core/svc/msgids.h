@@ -97,6 +97,7 @@
 #define MSGID_SBIE_INI_ADD_SETTING              0x1812
 #define MSGID_SBIE_INI_INS_SETTING              0x1813
 #define MSGID_SBIE_INI_DEL_SETTING              0x1814
+#define MSGID_SBIE_INI_CANCEL_CHANGES           0x1815
 #define MSGID_SBIE_INI_GET_VERSION              0x18AA
 #define MSGID_SBIE_INI_GET_WAIT_HANDLE          0x18AB
 #define MSGID_SBIE_INI_RUN_SBIE_CTRL            0x180A

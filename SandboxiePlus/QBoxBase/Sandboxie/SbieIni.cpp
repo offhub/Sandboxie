@@ -198,11 +198,17 @@ SB_STATUS CSbieIni::UpdateTextList(const QString &Setting, const QStringList& Li
 			NewSettings.append(Value);
 	}
 	// delete removed or changed settings
-	foreach(const QString& Value, OldSettings)
-		DelValue(Setting, Value);
+	foreach(const QString& Value, OldSettings) {
+		SB_STATUS status = DelValue(Setting, Value);
+		if (!status)
+			return status;
+	}
 	// add new or changed settings
-	foreach(const QString& Value, NewSettings)
-		AppendText(Setting, Value);
+	foreach(const QString& Value, NewSettings) {
+		SB_STATUS status = AppendText(Setting, Value);
+		if (!status)
+			return status;
+	}
 	return SB_OK;
 }
 

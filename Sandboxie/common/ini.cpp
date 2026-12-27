@@ -470,10 +470,7 @@ CIniFile::SIniSection* CIniFile::ReadHeader(WCHAR*& iniDataPtr)
 
 NTSTATUS CIniFile::SaveIni(const WCHAR* IniPath)
 {
-    NTSTATUS status;
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    std::wstring iniData;
-
+    HANDLE hFile;
     int retryCnt = 0;
 retry:
     hFile = CreateFileW(
@@ -488,6 +485,16 @@ retry:
         }
         return STATUS_OPEN_FAILED;
     }
+
+    NTSTATUS status = SaveIniToHandle(hFile);
+    CloseHandle(hFile);
+    return status;
+}
+
+NTSTATUS CIniFile::SaveIniToHandle(HANDLE hFile)
+{
+    NTSTATUS status;
+    std::wstring iniData;
 
     //
     // rebuild the ini from the cache with new values, if present, 
@@ -514,21 +521,31 @@ retry:
     ULONG lenWritten = 0;
 	if (m_Encoding == 1) { // UTF-8 Signature EF BB BF
         static const UCHAR bom[3] = { 0xEF, 0xBB, 0xBF };
-        WriteFile(hFile, bom, sizeof(bom), &lenWritten, NULL);
+        if (!WriteFile(hFile, bom, sizeof(bom), &lenWritten, NULL) || lenWritten != sizeof(bom))
+            return STATUS_UNEXPECTED_IO_ERROR;
     }
 	else { // UNICODE Byte Order Mark (little endian) FF FE
         static const UCHAR bom[2] = { 0xFF, 0xFE };
-        WriteFile(hFile, bom, sizeof(bom), &lenWritten, NULL);
+        if (!WriteFile(hFile, bom, sizeof(bom), &lenWritten, NULL) || lenWritten != sizeof(bom))
+            return STATUS_UNEXPECTED_IO_ERROR;
     }
 
     ULONG lenToWrite = wcslen(iniData.c_str()) * sizeof(WCHAR);
 
     char* text_utf8 = NULL;
-    if (m_Encoding == 1)
+    if (m_Encoding == 1 && lenToWrite)
     {
         ULONG utf8_len = WideCharToMultiByte(CP_UTF8, 0, iniData.c_str(), lenToWrite / sizeof(WCHAR), NULL, 0, NULL, NULL);
+        if (!utf8_len)
+            return STATUS_UNSUCCESSFUL;
         text_utf8 = (char*)HeapAlloc(GetProcessHeap(), 0, utf8_len);
+        if (!text_utf8)
+            return STATUS_INSUFFICIENT_RESOURCES;
         lenToWrite = WideCharToMultiByte(CP_UTF8, 0, iniData.c_str(), lenToWrite / sizeof(WCHAR), text_utf8, utf8_len, NULL, NULL);
+        if (lenToWrite != utf8_len) {
+            HeapFree(GetProcessHeap(), 0, text_utf8);
+            return STATUS_UNSUCCESSFUL;
+        }
     }
 
     if (! WriteFile(hFile, text_utf8 ? (void*)text_utf8 : (void*)iniData.c_str(), lenToWrite, &lenWritten, NULL))
@@ -543,8 +560,6 @@ retry:
         status = STATUS_INVALID_OFFSET_ALIGNMENT;
     else
         status = STATUS_SUCCESS;
-
-    CloseHandle(hFile);
 
     return status;
 }

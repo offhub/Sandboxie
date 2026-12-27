@@ -164,6 +164,24 @@ public:
 		}
 	}
 
+	bool IsCheckboxChanged(const QCheckBox* check) const
+	{
+		const QVariant baseline = check->property(CheckboxBaselineProperty);
+		return baseline.isValid() && baseline.toInt() != (int)check->checkState();
+	}
+
+	bool IsTextChanged(const QLineEdit* edit) const
+	{
+		const QVariant baseline = edit->property(ValueBaselineProperty);
+		return baseline.isValid() && baseline.toString() != edit->text();
+	}
+
+	bool IsComboChanged(const QComboBox* combo) const
+	{
+		const QVariant baseline = combo->property(ValueBaselineProperty);
+		return baseline.isValid() && baseline.toString() != ComboValue(combo);
+	}
+
 	void CaptureCheckboxBaselines()
 	{
 		foreach(QCheckBox* pCheck, m_pRoot->findChildren<QCheckBox*>()) {

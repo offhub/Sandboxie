@@ -1695,6 +1695,7 @@ void CSettingsWindow::LoadSettings()
 		m_HoldChange = true;
 		OnProtectionChange();
 		m_HoldChange = false;
+		m_ProtectionChanged = !m_NewPassword.isEmpty();
 
 		m_GeneralChanged = false;
 
@@ -1705,10 +1706,12 @@ void CSettingsWindow::LoadSettings()
 
 		ui.treeWarnProgs->clear();
 
-		foreach(const QString& Value, theAPI->GetGlobalSettings()->GetTextList("AlertProcess", false))
+		m_OriginalAlertProcesses = theAPI->GetGlobalSettings()->GetTextList("AlertProcess", false);
+		m_OriginalAlertFolders = theAPI->GetGlobalSettings()->GetTextList("AlertFolder", false);
+		foreach(const QString& Value, m_OriginalAlertProcesses)
 			AddWarnEntry(Value, 1);
 		
-		foreach(const QString& Value, theAPI->GetGlobalSettings()->GetTextList("AlertFolder", false))
+		foreach(const QString& Value, m_OriginalAlertFolders)
 			AddWarnEntry(Value, 2);
 
 		m_WarnProgsChanged = false;
@@ -1958,7 +1961,8 @@ void CSettingsWindow::UpdateDrives()
 
 	ui.treeVolumes->clear();
 
-	QStringList DisabledForceVolume = theAPI->GetGlobalSettings()->GetTextList("DisabledForceVolume", false);
+	m_OriginalDisabledVolumes = theAPI->GetGlobalSettings()->GetTextList("DisabledForceVolume", false);
+	QStringList DisabledForceVolume = m_OriginalDisabledVolumes;
 
 	auto volumes = ListAllVolumes();
 	auto drives = ListAllDrives();
@@ -2066,7 +2070,7 @@ void CSettingsWindow::WriteAdvancedCheck(QCheckBox* pCheck, const QString& Name,
 	//if (pCheck->checkState() == Qt::PartiallyChecked)
 	//	return;
 
-	if (!pCheck->isEnabled())
+	if (!pCheck->isEnabled() || !m_PendingChanges.IsCheckboxChanged(pCheck))
 		return;
 
 	SB_STATUS Status;
@@ -2107,8 +2111,19 @@ void CSettingsWindow::WriteTextList(const QString& Setting, const QStringList& L
 		throw Status;
 }
 
-void CSettingsWindow::SaveSettings()
+bool CSettingsWindow::SaveSettings()
 {
+	// Pick up edits made while automatic reload was disabled before any writes.
+	const bool watch = ui.chkWatchConfig->isChecked();
+	if (watch && !theConf->GetBool("Options/WatchIni", true) && theAPI->IsConnected()
+			&& theAPI->GetTarget() == CBoxAPI::eTargetWindows) {
+		SB_STATUS status = theAPI->ReloadConfig(true);
+		if (!status) {
+			theGUI->CheckResults(QList<SB_STATUS>() << status, this);
+			return false;
+		}
+	}
+
 	QString Lang = ui.uiLang->currentData().toString();
 	theConf->SetValue("Options/UiLanguage", Lang);
 #ifdef _WIN32
@@ -2152,12 +2167,16 @@ void CSettingsWindow::SaveSettings()
 	AutorunEnable(ui.chkAutoStart->isChecked());
 
 	if (theAPI->IsConnected()) {
-		if (ui.chkSvcStart->checkState() == Qt::Checked) {
-			theAPI->GetUserSettings()->SetBool("SbieCtrl_EnableAutoStart", true);
-			theAPI->GetUserSettings()->SetText("SbieCtrl_AutoStartAgent", "SandMan.exe -autorun");
+		if (m_PendingChanges.IsCheckboxChanged(ui.chkSvcStart) && ui.chkSvcStart->checkState() != Qt::PartiallyChecked) {
+			bool enabled = ui.chkSvcStart->isChecked();
+			SB_STATUS status = theAPI->GetUserSettings()->SetBool("SbieCtrl_EnableAutoStart", enabled);
+			if (status && enabled)
+				status = theAPI->GetUserSettings()->SetText("SbieCtrl_AutoStartAgent", "SandMan.exe -autorun");
+			if (!status) {
+				theGUI->CheckResults(QList<SB_STATUS>() << status, this);
+				return false;
+			}
 		}
-		else if (ui.chkSvcStart->checkState() == Qt::Unchecked)
-			theAPI->GetUserSettings()->SetBool("SbieCtrl_EnableAutoStart", false);
 
 		if (theAPI->GetTarget() == CBoxAPI::eTargetWindows) // the language of the driver's and the service's messages
 			theAPI->SbieIniSet("$", "Language", QString::number(LangId), CSbieIni::eIniUpdate, false);
@@ -2231,9 +2250,6 @@ void CSettingsWindow::SaveSettings()
 
 	theConf->SetValue("Options/WatchBoxSize", ui.chkMonitorSize->isChecked());
 
-	theConf->SetValue("Options/WatchIni", ui.chkWatchConfig->isChecked());
-	if (theAPI->IsConnected())
-		theAPI->WatchIni(true, ui.chkWatchConfig->isChecked());
 	if (m_SkipUACChanged)
 		SkipUacEnable(ui.chkSkipUAC->isChecked());
 
@@ -2288,8 +2304,18 @@ void CSettingsWindow::SaveSettings()
 
 	if (theAPI->IsConnected())
 	{
+		QList<bool*> pending;
+		for (bool* changed : { &m_MessagesChanged, &m_RunChanged, &m_GeneralChanged, &m_FeaturesChanged,
+				&m_ImportChanged, &m_ProtectionChanged, &m_WarnProgsChanged, &m_VolumeChanged, &m_CompatChanged }) {
+			if (*changed)
+				pending.append(changed);
+		}
 		try
 		{
+			auto check = [](const SB_STATUS& status) {
+				if (!status)
+					throw status;
+			};
 			if (m_MessagesChanged)
 			{
 				m_MessagesChanged = false;
@@ -2302,7 +2328,7 @@ void CSettingsWindow::SaveSettings()
 					else
 						HiddenMessages.append(pItem->text(0));
 				}
-				theAPI->GetUserSettings()->UpdateTextList("SbieCtrl_HideMessage", HiddenMessages, false);
+				check(theAPI->GetUserSettings()->UpdateTextList("SbieCtrl_HideMessage", HiddenMessages, false));
 			}
 
 			if (m_RunChanged) 
@@ -2314,25 +2340,31 @@ void CSettingsWindow::SaveSettings()
 					RunCommands.prepend(MakeRunEntry(ui.treeRun->topLevelItem(i)));
 
 				//WriteTextList("RunCommand", RunCommands);
-				theAPI->GetGlobalSettings()->DelValue("RunCommand");
+				check(theAPI->GetGlobalSettings()->DelValue("RunCommand"));
 				foreach(const QString & Value, RunCommands)
-					theAPI->GetGlobalSettings()->AppendText("RunCommand", Value);
+					check(theAPI->GetGlobalSettings()->AppendText("RunCommand", Value));
 			}
 
 			if (m_GeneralChanged)
 			{
 				m_GeneralChanged = false;
 
-				WriteText("DefaultBox", ui.cmbDefault->currentData().toString());
+				if (m_PendingChanges.IsComboChanged(ui.cmbDefault))
+					WriteText("DefaultBox", ui.cmbDefault->currentData().toString());
 
-				WriteText("FileRootPath", ui.fileRoot->currentText()); //ui.fileRoot->setText("\\??\\%SystemDrive%\\Sandbox\\%USER%\\%SANDBOX%");
+				if (m_PendingChanges.IsComboChanged(ui.fileRoot))
+					WriteText("FileRootPath", ui.fileRoot->currentText()); //ui.fileRoot->setText("\\??\\%SystemDrive%\\Sandbox\\%USER%\\%SANDBOX%");
 				WriteAdvancedCheck(ui.chkLockBox, "LockBoxToUser", "y", "");
 				//WriteAdvancedCheck(ui.chkSeparateUserFolders, "SeparateUserFolders", "", "n");
-				WriteText("KeyRootPath", ui.regRoot->currentText()); //ui.regRoot->setText("\\REGISTRY\\USER\\Sandbox_%USER%_%SANDBOX%");
-				WriteText("IpcRootPath", ui.ipcRoot->currentText()); //ui.ipcRoot->setText("\\Sandbox\\%USER%\\%SANDBOX%\\Session_%SESSION%");
+				if (m_PendingChanges.IsComboChanged(ui.regRoot))
+					WriteText("KeyRootPath", ui.regRoot->currentText()); //ui.regRoot->setText("\\REGISTRY\\USER\\Sandbox_%USER%_%SANDBOX%");
+				if (m_PendingChanges.IsComboChanged(ui.ipcRoot))
+					WriteText("IpcRootPath", ui.ipcRoot->currentText()); //ui.ipcRoot->setText("\\Sandbox\\%USER%\\%SANDBOX%\\Session_%SESSION%");
 
-				WriteText("RamDiskSizeKb", ui.chkRamDisk->isChecked() ? ui.txtRamLimit->text() : "");
-				WriteText("RamDiskLetter", ui.chkRamLetter->isChecked() ? ui.cmbRamLetter->currentText() : "");
+				if (m_PendingChanges.IsCheckboxChanged(ui.chkRamDisk) || m_PendingChanges.IsTextChanged(ui.txtRamLimit))
+					WriteText("RamDiskSizeKb", ui.chkRamDisk->isChecked() ? ui.txtRamLimit->text() : "");
+				if (m_PendingChanges.IsCheckboxChanged(ui.chkRamLetter) || m_PendingChanges.IsComboChanged(ui.cmbRamLetter))
+					WriteText("RamDiskLetter", ui.chkRamLetter->isChecked() ? ui.cmbRamLetter->currentText() : "");
 
 				WriteAdvancedCheck(ui.chkWFP, "NetworkEnableWFP", "y", "");
 				WriteAdvancedCheck(ui.chkObjCb, "EnableObjectFiltering", "", "n");
@@ -2340,12 +2372,13 @@ void CSettingsWindow::SaveSettings()
 				WriteAdvancedCheck(ui.chkSbieLogon, "SandboxieLogon", "y", "");
 				WriteAdvancedCheck(ui.chkSbieAll, "SandboxieAllGroup", "", "n");
 				WriteAdvancedCheck(ui.chkSbieUAC, "UseSandboxieUAC", "", "n");
-				WriteText("BoxAliasDisplayMode", ui.cmbBoxAliasDisplayMode->currentData().toInt() == 2
-					? QString() : QString::number(ui.cmbBoxAliasDisplayMode->currentData().toInt()));
+				if (m_PendingChanges.IsComboChanged(ui.cmbBoxAliasDisplayMode))
+					WriteText("BoxAliasDisplayMode", ui.cmbBoxAliasDisplayMode->currentData().toInt() == 2
+						? QString() : QString::number(ui.cmbBoxAliasDisplayMode->currentData().toInt()));
 
 				if (m_FeaturesChanged) {
 					m_FeaturesChanged = false;
-					theAPI->ReloadConfig(true);
+					check(theAPI->ReloadConfig(true));
 				}
 			}
 
@@ -2367,17 +2400,17 @@ void CSettingsWindow::SaveSettings()
 				WriteAdvancedCheck(ui.chkAdminOnly, "EditAdminOnly", "y", "");
 
 				bool isPassSet = !theAPI->GetGlobalSettings()->GetText("EditPassword", "").isEmpty();
-				if (ui.chkPassRequired->isChecked())
+				if (ui.chkPassRequired->isChecked() && (m_PendingChanges.IsCheckboxChanged(ui.chkPassRequired) || !m_NewPassword.isEmpty()))
 				{
 					if (!isPassSet && m_NewPassword.isEmpty())
 						OnSetPassword(); // request password entry if it wasn't entered already
 					if (!m_NewPassword.isEmpty()) {
-						theAPI->LockConfig(m_NewPassword); // set new/changed password
+						check(theAPI->LockConfig(m_NewPassword)); // set new/changed password
 						m_NewPassword.clear();
 					}
 				}
-				else if (isPassSet)
-					theAPI->LockConfig(QString()); // clear password
+				else if (isPassSet && m_PendingChanges.IsCheckboxChanged(ui.chkPassRequired))
+					check(theAPI->LockConfig(QString())); // clear password
 
 				WriteAdvancedCheck(ui.chkAdminOnlyFP, "ForceDisableAdminOnly", "y", "");
 				WriteAdvancedCheck(ui.chkClearPass, "ForgetPassword", "y", "");
@@ -2405,14 +2438,17 @@ void CSettingsWindow::SaveSettings()
 					}
 				}
 
-				WriteTextList("AlertProcess", AlertProcess);
-				WriteTextList("AlertFolder", AlertFolder);
+				if (AlertProcess != m_OriginalAlertProcesses)
+					WriteTextList("AlertProcess", AlertProcess);
+				if (AlertFolder != m_OriginalAlertFolders)
+					WriteTextList("AlertFolder", AlertFolder);
 			}
 
 			WriteAdvancedCheck(ui.chkSandboxMoTW, "ForceMarkOfTheWeb", "y", "");
 			WriteAdvancedCheck(ui.chkForceBoxDocs, "ForceBoxDocs", "y", "");
 
-			if (theAPI->GetTarget() == CBoxAPI::eTargetWindows) { // forcing downloaded files into a box is Sandboxie's
+			if (theAPI->GetTarget() == CBoxAPI::eTargetWindows && (m_PendingChanges.IsComboChanged(ui.cmbMoTWSandbox)
+					|| (m_PendingChanges.IsCheckboxChanged(ui.chkSandboxMoTW) && ui.chkSandboxMoTW->isChecked()))) {
 				QString MoTWSandbox = ui.cmbMoTWSandbox->currentData().toString();
 				SB_STATUS Status = theAPI->ValidateName(MoTWSandbox);
 				if (Status.IsError())
@@ -2427,12 +2463,15 @@ void CSettingsWindow::SaveSettings()
 
 				WriteAdvancedCheck(ui.chkSandboxUsb, "ForceUsbDrives", "y", "");
 
-				QString UsbSandbox = ui.cmbUsbSandbox->currentData().toString();
-				SB_STATUS Status = theAPI->ValidateName(UsbSandbox);
-				if (Status.IsError())
-					QMessageBox::warning(this, "Sandboxie-Plus", theGUI->FormatError(Status));
-				else
-					WriteText("UsbSandbox", UsbSandbox);
+				if (m_PendingChanges.IsComboChanged(ui.cmbUsbSandbox)
+						|| (m_PendingChanges.IsCheckboxChanged(ui.chkSandboxUsb) && ui.chkSandboxUsb->isChecked())) {
+					QString UsbSandbox = ui.cmbUsbSandbox->currentData().toString();
+					SB_STATUS Status = theAPI->ValidateName(UsbSandbox);
+					if (Status.IsError())
+						QMessageBox::warning(this, "Sandboxie-Plus", theGUI->FormatError(Status));
+					else
+						WriteText("UsbSandbox", UsbSandbox);
+				}
 
 				QStringList DisabledForceVolume;
 				for (int i = 0; i < ui.treeVolumes->topLevelItemCount(); i++) {
@@ -2442,7 +2481,10 @@ void CSettingsWindow::SaveSettings()
 					}
 				}
 
-				WriteTextList("DisabledForceVolume", DisabledForceVolume);
+				// Attached volumes are displayed before disconnected ones.
+				if (QSet<QString>(DisabledForceVolume.begin(), DisabledForceVolume.end()) !=
+						QSet<QString>(m_OriginalDisabledVolumes.begin(), m_OriginalDisabledVolumes.end()))
+					WriteTextList("DisabledForceVolume", DisabledForceVolume);
 
 				theGUI->UpdateForceUSB();
 			}
@@ -2478,7 +2520,10 @@ void CSettingsWindow::SaveSettings()
 		}
 		catch (SB_STATUS Status)
 		{
-			theGUI->CheckResults(QList<SB_STATUS>() << Status, theGUI);
+			for (bool* changed : pending)
+				*changed = true;
+			theGUI->CheckResults(QList<SB_STATUS>() << Status, this);
+			return false;
 		}
 	}
 
@@ -2528,7 +2573,11 @@ void CSettingsWindow::SaveSettings()
 	theConf->SetValue("Options/AutoSubmitIssueReports", ui.radAutoReport->isChecked());
 #endif
 
+	theConf->SetValue("Options/WatchIni", watch);
+	if (theAPI->IsConnected())
+		theAPI->WatchIni(true, watch);
 	emit OptionsChanged(m_bRebuildUI);
+	return true;
 }
 
 
@@ -2563,8 +2612,8 @@ bool CSettingsWindow::apply()
 		if (!SaveIniSection())
 			return false;
 	}
-	else
-		SaveSettings();
+	else if (!SaveSettings())
+		return false;
 	LoadSettings();
 	return true;
 }

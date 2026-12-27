@@ -22,6 +22,8 @@
 
 #include "stdafx.h"
 
+#include <memory>
+
 #include <wincrypt.h>
 #include <wtsapi32.h>
 #include <userenv.h>
@@ -79,7 +81,7 @@ SbieIniServer::~SbieIniServer()
 
     EnterCriticalSection(&m_instance->m_critsec);
     
-    delete m_pSbieIni;
+    DiscardPendingChanges();
 
     LeaveCriticalSection(&m_instance->m_critsec);
 
@@ -211,12 +213,26 @@ MSG_HEADER *SbieIniServer::Handler2(MSG_HEADER *msg)
     }
 
 
-    //
-    // the below opcodes require the ini to be cached
-    //
+    // Only the process staging a batch may cancel or commit it. Do not
+    // carry abandoned changes over to another application or a reused PID.
+    const ULONG caller = PipeServer::GetCallerProcessId();
+    if (m_IniOwner && WaitForSingleObject(m_IniOwner, 0) == WAIT_OBJECT_0)
+        DiscardPendingChanges();
+    if (msg->msgid == MSGID_SBIE_INI_CANCEL_CHANGES) {
+        if (m_IniPending == caller)
+            DiscardPendingChanges();
+        return SHORT_REPLY(STATUS_SUCCESS);
+    }
+    // Testing credentials must not publish changes staged by the password prompt's caller.
+    if (msg->msgid == MSGID_SBIE_INI_TEST_PASSWORD && m_IniPending)
+        return SHORT_REPLY(SetOrTestPassword(msg));
 
-    if (m_pSbieIni == NULL) {
+    if (m_IniPending && m_IniPending != caller && msg->msgid != MSGID_SBIE_INI_GET_SETTING)
+        return SHORT_REPLY(STATUS_DEVICE_BUSY);
 
+    // Validate once before the first edit, never between deferred settings.
+    // A read-only lookup can still use the existing cache.
+    if (!m_pSbieIni || (!m_IniPending && msg->msgid != MSGID_SBIE_INI_GET_SETTING)) {
         if (!NT_SUCCESS(status = CacheConfig()))
             return SHORT_REPLY(status);
     }
@@ -297,6 +313,20 @@ MSG_HEADER *SbieIniServer::Handler2(MSG_HEADER *msg)
         status = AddSetting(msg, true);
     else if (msg->msgid == MSGID_SBIE_INI_DEL_SETTING)
         status = DelSetting(msg);
+
+    // The empty commit and the service language request do not edit the INI.
+    if (NT_SUCCESS(status) && !req->refresh && (msg->msgid != MSGID_SBIE_INI_SET_SETTING ||
+            ((req->setting[0] || req->value_len) && wcscmp(req->section, L"$") != 0)))
+    {
+        if (!m_IniOwner) {
+            m_IniOwner = OpenProcess(SYNCHRONIZE, FALSE, caller);
+            if (!m_IniOwner) {
+                DiscardPendingChanges();
+                return SHORT_REPLY(STATUS_OPEN_FAILED);
+            }
+        }
+        m_IniPending = caller;
+    }
 
     if (NT_SUCCESS(status) && req->refresh) {
         SBIE_INI_REFRESH_RPL version = {};
@@ -937,6 +967,18 @@ ULONG SbieIniServer::IsCallerAuthorized(HANDLE hToken, const WCHAR *Password, co
 }
 
 
+void SbieIniServer::DiscardPendingChanges()
+{
+    delete m_pSbieIni;
+    m_pSbieIni = NULL;
+    m_IniPending = 0;
+    if (m_IniOwner) {
+        CloseHandle(m_IniOwner);
+        m_IniOwner = NULL;
+    }
+}
+
+
 //---------------------------------------------------------------------------
 // NotifyConfigReloaded
 //---------------------------------------------------------------------------
@@ -949,8 +991,8 @@ void SbieIniServer::NotifyConfigReloaded()
 
     EnterCriticalSection(&m_instance->m_critsec);
     
-    // purge config cache
-    if (m_instance->m_pSbieIni != NULL) {
+    // The commit checks the original contents before writing this batch.
+    if (!m_instance->m_IniPending && m_instance->m_pSbieIni != NULL) {
         delete m_instance->m_pSbieIni;
         m_instance->m_pSbieIni = NULL;
     }
@@ -964,18 +1006,15 @@ void SbieIniServer::NotifyConfigReloaded()
 //---------------------------------------------------------------------------
 
 
+static bool HashLoadedIni(HANDLE file, UCHAR (&digest)[32]);
+
 ULONG SbieIniServer::CacheConfig()
 {
-    if (m_pSbieIni != NULL) {
-        delete m_pSbieIni;
-        m_pSbieIni = NULL;
-    }
-
     WCHAR *IniPath;
     if (! GetIniPath(&IniPath))
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    WCHAR* iniData = NULL;
+    UCHAR digest[32] = {};
     HANDLE hFile = INVALID_HANDLE_VALUE;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
@@ -1001,19 +1040,36 @@ ULONG SbieIniServer::CacheConfig()
         }
     }
 
-    UnlockConf();
+    // Keep the file stable between the fingerprint and the parser's open.
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        hFile = CreateFileW(IniPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (hFile == INVALID_HANDLE_VALUE || !HashLoadedIni(hFile, digest))
+            goto finish;
 
-    //
-	// Read the file
-    //
+        if (m_pSbieIni && m_IniExists && !memcmp(digest, m_IniHash, sizeof(digest))) {
+            status = STATUS_SUCCESS;
+            goto finish;
+        }
+    }
 
-	m_pSbieIni = new CIniFile();
+    delete m_pSbieIni;
+    m_pSbieIni = new CIniFile();
     status = m_pSbieIni->LoadIni(IniPath);
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        m_IniExists = hFile != INVALID_HANDLE_VALUE;
+        memcpy(m_IniHash, digest, sizeof(digest));
+    } else {
         SbieApi_LogEx(m_session_id, 2322, L"[99 / 0x%08X]", status);
     }
 
 finish:
+    if (hFile != INVALID_HANDLE_VALUE)
+        CloseHandle(hFile);
+    if (!NT_SUCCESS(status)) {
+        delete m_pSbieIni;
+        m_pSbieIni = NULL;
+    }
     LockConf(IniPath);
 
     HeapFree(GetProcessHeap(), 0, IniPath);
@@ -1314,10 +1370,13 @@ cleanup:
 //---------------------------------------------------------------------------
 
 
-static bool HashLoadedIni(HANDLE file, SBIE_INI_REFRESH_RPL *reply)
+static bool HashLoadedIni(HANDLE file, UCHAR (&digest)[32])
 {
     LARGE_INTEGER length;
-    if (!GetFileSizeEx(file, &length) || length.QuadPart > SBIE_INI_HASH_LIMIT)
+    LARGE_INTEGER start = {};
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !GetFileSizeEx(file, &length) || !SetFilePointerEx(file, start, NULL, FILE_BEGIN))
         return false;
 
     HCRYPTPROV provider = 0;
@@ -1332,19 +1391,44 @@ static bool HashLoadedIni(HANDLE file, SBIE_INI_REFRESH_RPL *reply)
         DWORD count;
         while (ReadFile(file, buffer, sizeof(buffer), &count, NULL)) {
             if (!count) {
-                DWORD size = sizeof(reply->sha256);
-                ok = CryptGetHashParam(hash, HP_HASHVAL, reply->sha256, &size, 0)
-                    && size == sizeof(reply->sha256);
+                DWORD size = sizeof(digest);
+                ok = !length.QuadPart && CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0)
+                    && size == sizeof(digest);
                 break;
             }
+            length.QuadPart -= count;
             if (!CryptHashData(hash, buffer, count, 0))
                 break;
         }
         CryptDestroyHash(hash);
     }
     CryptReleaseContext(provider, 0);
-    return ok;
+    return ok && SetFilePointerEx(file, start, NULL, FILE_BEGIN);
 }
+
+static bool RestoreIni(HANDLE file, const WCHAR *path, const UCHAR (&original)[32])
+{
+    HANDLE backup = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (backup == INVALID_HANDLE_VALUE)
+        return false;
+
+    LARGE_INTEGER start = {};
+    BYTE buffer[16384];
+    DWORD count, written;
+    UCHAR digest[32];
+    bool ok = HashLoadedIni(backup, digest) && !memcmp(original, digest, sizeof(digest))
+        && SetFilePointerEx(file, start, NULL, FILE_BEGIN);
+    while (ok) {
+        ok = ReadFile(backup, buffer, sizeof(buffer), &count, NULL) != FALSE;
+        if (!ok || !count)
+            break;
+        ok = WriteFile(file, buffer, count, &written, NULL) && written == count;
+    }
+    CloseHandle(backup);
+    return ok && SetEndOfFile(file);
+}
+
 
 //---------------------------------------------------------------------------
 // RefreshConf
@@ -1355,8 +1439,12 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
     if (!m_pSbieIni)
         return STATUS_UNSUCCESSFUL;
 
+    // A failed batch is rejected as a whole. Never commit it on a later request.
+    std::unique_ptr<CIniFile> pending(m_pSbieIni);
+    m_pSbieIni = NULL;
+    DiscardPendingChanges();
+
     WCHAR *IniPath;
-    BOOLEAN IsUTF8 = FALSE;
     if (! GetIniPath(&IniPath))
         return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -1372,7 +1460,12 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
 
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
-    bool RestoreOnError = false;
+    bool backup = false;
+    bool writing = false;
+    UCHAR saved[32] = {};
+    HANDLE file = INVALID_HANDLE_VALUE;
+    UCHAR digest[32] = {};
+    LARGE_INTEGER length = {};
 
     //
     // check that attributes are valid, and remove any system attributes
@@ -1411,45 +1504,76 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
         }
     }
 
-    //
-    // create a backup copy
-    //
+    UnlockConf();
 
-    if (CopyFile(IniPath, TmpPath, FALSE))
-        RestoreOnError = true;
-    else {
-        if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+    // A disappearing file is a conflict too. CREATE_NEW prevents a new file
+    // appearing between the missing-file check and the first save.
+    if (m_IniExists) {
+        if (!CopyFile(IniPath, TmpPath, TRUE)) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND)
+                status = STATUS_REVISION_MISMATCH;
             SbieApi_LogEx(m_session_id, 2322, L"[14 / %d]", GetLastError());
+            goto finish;
+        }
+        backup = true;
+    }
+
+    file = CreateFileW(IniPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+        m_IniExists ? OPEN_EXISTING : CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        status = (error == ERROR_FILE_EXISTS || error == ERROR_FILE_NOT_FOUND)
+            ? STATUS_REVISION_MISMATCH : STATUS_OPEN_FAILED;
+        goto finish;
+    }
+
+    // Compare and write through the same handle. No other writer can replace
+    // the file between validation and truncation.
+    if (m_IniExists) {
+        if (!HashLoadedIni(file, digest))
+            goto finish;
+        if (memcmp(m_IniHash, digest, sizeof(digest))) {
+            status = STATUS_REVISION_MISMATCH;
             goto finish;
         }
     }
 
-    //
-    // overwrite Sandboxie.ini
-    //
-
-    UnlockConf();
-
-    status = m_pSbieIni->SaveIni(IniPath);
+    writing = true;
+    status = pending->SaveIniToHandle(file);
     if (!NT_SUCCESS(status)) {
-        reply = nullptr; // A reload of the previous file cannot confirm this save.
         SbieApi_LogEx(m_session_id, 2322, L"[99 / 0x%08X]", status);
+        goto finish;
     }
-
-    //
-    // apply new Sandboxie.ini into the driver
-    //
+    if (!HashLoadedIni(file, saved) || !GetFileSizeEx(file, &length)) {
+        status = STATUS_UNSUCCESSFUL;
+        goto finish;
+    }
+    CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
 
     {
-        // Pin the same bytes across reload and hashing. Without a stable
-        // read handle the client must process the watcher event normally.
-        HANDLE file = reply ? CreateFileW(IniPath, GENERIC_READ, FILE_SHARE_READ,
-            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
-        const bool hashed = file != INVALID_HANDLE_VALUE && HashLoadedIni(file, reply);
+        // The driver opens with FILE_SHARE_READ. Check for another writer
+        // in the gap after closing the write handle before acknowledging.
+        HANDLE pin = CreateFileW(IniPath, GENERIC_READ, FILE_SHARE_READ,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (pin == INVALID_HANDLE_VALUE || !HashLoadedIni(pin, digest)) {
+            if (pin != INVALID_HANDLE_VALUE)
+                CloseHandle(pin);
+            status = STATUS_OPEN_FAILED;
+            goto finish;
+        }
+        if (memcmp(saved, digest, sizeof(saved))) {
+            CloseHandle(pin);
+            writing = false;
+            status = STATUS_REVISION_MISMATCH;
+            goto finish;
+        }
+        const bool hashed = reply && length.QuadPart <= SBIE_INI_HASH_LIMIT;
+        if (hashed)
+            memcpy(reply->sha256, saved, sizeof(saved));
         // A matching watcher event will skip its reconfiguring reload.
         status = SbieApi_ReloadConf(m_session_id, hashed ? SBIE_CONF_FLAG_RECONFIGURE : 0);
-        if (file != INVALID_HANDLE_VALUE)
-            CloseHandle(file);
+        CloseHandle(pin);
         if (hashed && status == STATUS_SUCCESS)
             reply->h.length = sizeof(*reply);
         else if (hashed && status == STATUS_OPERATION_IN_PROGRESS) {
@@ -1461,21 +1585,37 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
 
 finish:
 
-    if ((! NT_SUCCESS(status)) && RestoreOnError) {
-        if (! CopyFile(TmpPath, IniPath, FALSE))
+    if (!NT_SUCCESS(status) && backup && writing) {
+        // A failed driver reload must not undo a subsequent external edit.
+        bool restore = file != INVALID_HANDLE_VALUE;
+        if (!restore) {
+            file = CreateFileW(IniPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            restore = file != INVALID_HANDLE_VALUE && HashLoadedIni(file, digest)
+                && !memcmp(saved, digest, sizeof(digest));
+        }
+        if (restore && !RestoreIni(file, TmpPath, m_IniHash))
             SbieApi_LogEx(m_session_id, 2322, L"[18 / %d]", GetLastError());
     }
+    if (file != INVALID_HANDLE_VALUE)
+        CloseHandle(file);
 
     if (attrs & REMOVABLE_ATTRS)
         SetFileAttributes(IniPath, attrs);
 
-    DeleteFile(TmpPath);
+    if (backup)
+        DeleteFile(TmpPath);
 
     LockConf(IniPath);
 
     HeapFree(GetProcessHeap(), 0, IniPath);
     HeapFree(GetProcessHeap(), 0, TmpPath);
 
+    if (NT_SUCCESS(status)) {
+        m_IniExists = true;
+        memcpy(m_IniHash, saved, sizeof(saved));
+        m_pSbieIni = pending.release();
+    }
     return status;
 }
 

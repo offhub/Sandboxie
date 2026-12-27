@@ -906,9 +906,29 @@ SB_STATUS CSbieAPI::TakeOver()
 
 void CSbieAPI::CommitIniChanges()
 {
+	CommitIniChangesEx();
+}
+
+SB_STATUS CSbieAPI::CancelIniChanges()
+{
+	MSG_HEADER req = { sizeof(MSG_HEADER), MSGID_SBIE_INI_CANCEL_CHANGES };
+	SScoped<MSG_HEADER> reply;
+	SB_STATUS status = CallServer(&req, &reply);
+	if (!status)
+		return status;
+	if (!reply || reply.Size() != sizeof(MSG_HEADER))
+		return SB_ERR(STATUS_UNSUCCESSFUL);
+	if (reply->status)
+		return SB_ERR(reply->status);
+	return SB_OK;
+}
+
+SB_STATUS CSbieAPI::CommitIniChangesEx()
+{
 	// Keep watching during the service call so a concurrent edit stays visible.
-	SbieIniSet("", "", "");
+	SB_STATUS status = SbieIniSet("", "", "");
 	m_bBoxesDirty = true;
+	return status;
 }
 
 void CSbieAPI::OnReloadConfig()
@@ -1288,6 +1308,8 @@ retry:
 		}
 		return SB_ERR(SB_NotAuthorized, QVariantList() << SectionName, status);
 	}
+	if (status == STATUS_REVISION_MISMATCH)
+		return SB_ERR(SB_Message, QVariantList() << tr("Sandboxie.ini changed during the save. The pending changes were not written. Reload the configuration and review your edits before retrying."), status);
 	return SB_ERR(SB_ConfigFailed, QVariantList() << SettingName << SectionName << CSbieAPI__FormatNtStatus(status), status);
 }
 

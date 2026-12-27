@@ -455,7 +455,7 @@ protected:
 	static bool IsSbieTarget();
 	class QCheckBox* m_pImageTrace = NULL;	// tracing of libraries loaded: only where the box's programs are Wine's
 	void LoadConfig();
-	void SaveConfig();
+	bool SaveConfig();
 	void UpdateCurrentTab();
 
 	void CreateGeneral();

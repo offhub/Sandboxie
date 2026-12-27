@@ -197,7 +197,7 @@ protected:
 	void	ApplyPlatform(); // SettingsPlatform.cpp
 
 	void	LoadSettings();
-	void	SaveSettings();
+	bool	SaveSettings();
 
 	void	LoadTemplates();
 	void	LoadCompat(bool bCheck, bool bResetChanges = false);
@@ -222,6 +222,9 @@ protected:
 	QString m_NewPassword;
 	bool	m_MessagesChanged;
 	bool	m_WarnProgsChanged;
+	QStringList m_OriginalAlertProcesses;
+	QStringList m_OriginalAlertFolders;
+	QStringList m_OriginalDisabledVolumes;
 	bool    m_VolumeChanged;
 	bool	m_CompatChanged;
 	bool	m_RunChanged;

@@ -112,6 +112,11 @@ protected:
     WCHAR m_username[256];
     WCHAR m_sectionname[128];
     class CIniFile* m_pSbieIni;
+    void DiscardPendingChanges();
+    ULONG m_IniPending = 0; // process that owns the deferred changes
+    HANDLE m_IniOwner = NULL;
+    bool m_IniExists = false;
+    UCHAR m_IniHash[32] = {};
     HANDLE m_hLockFile;
     ULONG m_session_id;
 
