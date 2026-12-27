@@ -298,8 +298,17 @@ MSG_HEADER *SbieIniServer::Handler2(MSG_HEADER *msg)
     else if (msg->msgid == MSGID_SBIE_INI_DEL_SETTING)
         status = DelSetting(msg);
 
-    if (NT_SUCCESS(status) && req->refresh)
-        status = RefreshConf();
+    if (NT_SUCCESS(status) && req->refresh) {
+        SBIE_INI_REFRESH_RPL version = {};
+        status = RefreshConf(req->refresh == SBIE_INI_REFRESH_WITH_HASH ? &version : nullptr);
+        if (status == STATUS_SUCCESS && version.h.length) {
+            MSG_HEADER *reply = LONG_REPLY(sizeof(version));
+            if (reply) {
+                memcpy(reply, &version, sizeof(version));
+                return reply;
+            }
+        }
+    }
 
     if (status == STATUS_INSUFFICIENT_RESOURCES)
         SbieApi_LogEx(m_session_id, 2305, NULL);
@@ -1301,11 +1310,47 @@ cleanup:
 
 
 //---------------------------------------------------------------------------
-// RefreshConf
+// HashLoadedIni
 //---------------------------------------------------------------------------
 
 
-ULONG SbieIniServer::RefreshConf()
+static bool HashLoadedIni(HANDLE file, SBIE_INI_REFRESH_RPL *reply)
+{
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx(file, &length) || length.QuadPart > SBIE_INI_HASH_LIMIT)
+        return false;
+
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    if (!CryptAcquireContext(&provider, NULL, MS_ENH_RSA_AES_PROV, PROV_RSA_AES,
+                             CRYPT_VERIFYCONTEXT | CRYPT_SILENT))
+        return false;
+
+    bool ok = false;
+    if (CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash)) {
+        BYTE buffer[16384];
+        DWORD count;
+        while (ReadFile(file, buffer, sizeof(buffer), &count, NULL)) {
+            if (!count) {
+                DWORD size = sizeof(reply->sha256);
+                ok = CryptGetHashParam(hash, HP_HASHVAL, reply->sha256, &size, 0)
+                    && size == sizeof(reply->sha256);
+                break;
+            }
+            if (!CryptHashData(hash, buffer, count, 0))
+                break;
+        }
+        CryptDestroyHash(hash);
+    }
+    CryptReleaseContext(provider, 0);
+    return ok;
+}
+
+//---------------------------------------------------------------------------
+// RefreshConf
+//---------------------------------------------------------------------------
+
+ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
 {
     if (!m_pSbieIni)
         return STATUS_UNSUCCESSFUL;
@@ -1387,6 +1432,7 @@ ULONG SbieIniServer::RefreshConf()
 
     status = m_pSbieIni->SaveIni(IniPath);
     if (!NT_SUCCESS(status)) {
+        reply = nullptr; // A reload of the previous file cannot confirm this save.
         SbieApi_LogEx(m_session_id, 2322, L"[99 / 0x%08X]", status);
     }
 
@@ -1394,7 +1440,24 @@ ULONG SbieIniServer::RefreshConf()
     // apply new Sandboxie.ini into the driver
     //
 
-    status = SbieApi_ReloadConf(m_session_id, 0);
+    {
+        // Pin the same bytes across reload and hashing. Without a stable
+        // read handle the client must process the watcher event normally.
+        HANDLE file = reply ? CreateFileW(IniPath, GENERIC_READ, FILE_SHARE_READ,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL) : INVALID_HANDLE_VALUE;
+        const bool hashed = file != INVALID_HANDLE_VALUE && HashLoadedIni(file, reply);
+        // A matching watcher event will skip its reconfiguring reload.
+        status = SbieApi_ReloadConf(m_session_id, hashed ? SBIE_CONF_FLAG_RECONFIGURE : 0);
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+        if (hashed && status == STATUS_SUCCESS)
+            reply->h.length = sizeof(*reply);
+        else if (hashed && status == STATUS_OPERATION_IN_PROGRESS) {
+            // Conf_Read already published the file. Keep the ordinary save
+            // path and let the watcher retry reconfiguration.
+            status = SbieApi_ReloadConf(m_session_id, 0);
+        }
+    }
 
 finish:
 

@@ -76,11 +76,14 @@ CBoxedProcess* CBoxAPI::NewBoxedProcess(quint32 ProcessId, class CSandBox* pBox)
 SB_STATUS CBoxAPI::WatchIni(bool bEnable, bool bReLoad)
 {
 	if (bEnable) {
-		m_IniWatcher.addPath(m_IniPath);
+		if (!m_IniWatcher.files().contains(m_IniPath))
+			m_IniWatcher.addPath(m_IniPath);
 		m_IniReLoad = bReLoad;
 	}
-	else
+	else {
+		m_IniReLoad = false;
 		m_IniWatcher.removePath(m_IniPath);
+	}
 	return SB_OK;
 }
 

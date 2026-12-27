@@ -17,6 +17,8 @@
 
 #include "stdafx.h"
 #include <QDebug>
+#include <QCryptographicHash>
+#include <QFile>
 #include <QStandardPaths>
 #include "SbieAPI.h"
 #include "Helpers/DbgHelper.h"
@@ -108,6 +110,7 @@ struct SSbieAPI
 	WCHAR QueueName[64];
 
 	QString Password;
+	QByteArray SavedIniHash;
 
 	ULONG sessionId;
 
@@ -408,6 +411,7 @@ SB_STATUS CSbieAPI::Connect(bool takeOver, bool withQueue)
 
 	bool bHome = false;
 	m_IniPath = GetIniPath(&bHome);
+	m->SavedIniHash.clear();
 	qDebug() << "Config file:" << m_IniPath << (bHome ? "(home)" : "(system)");
 
 	if (m_UserName.isEmpty()) {
@@ -900,12 +904,38 @@ SB_STATUS CSbieAPI::TakeOver()
 	return SB_OK;
 }
 
+void CSbieAPI::CommitIniChanges()
+{
+	// Keep watching during the service call so a concurrent edit stays visible.
+	SbieIniSet("", "", "");
+	m_bBoxesDirty = true;
+}
+
 void CSbieAPI::OnReloadConfig()
 {
 	m_bReloadPending = false;
 	m_bBoxesDirty = true;
-	if (m_IniReLoad) 
-		ReloadConfig(true);
+	QByteArray saved;
+	saved.swap(m->SavedIniHash);
+	if (!IsConnected())
+		return;
+
+	// Editors may replace the file, which removes the original watch.
+	if (!m_IniWatcher.files().contains(m_IniPath))
+		m_IniWatcher.addPath(m_IniPath);
+	if (!m_IniReLoad)
+		return;
+
+	if (!saved.isEmpty()) {
+		QFile file(m_IniPath);
+		QCryptographicHash hash(QCryptographicHash::Sha256);
+		if (file.open(QIODevice::ReadOnly) && file.size() <= SBIE_INI_HASH_LIMIT && hash.addData(&file)
+			&& file.error() == QFileDevice::NoError && hash.result() == saved) {
+			emit ConfigReloaded();
+			return;
+		}
+	}
+	ReloadConfig(true);
 }
 
 extern "C" {
@@ -1239,6 +1269,12 @@ retry:
 	if (!Status || !rpl)
 		return Status;
 	ULONG status = rpl->status;
+	if (status == 0 && rpl.Size() == sizeof(SBIE_INI_REFRESH_RPL) && rpl->length == rpl.Size()
+		&& QThread::currentThread() == thread() && ((MSG_HEADER*)RequestBuf)->length >= sizeof(SBIE_INI_SETTING_REQ)
+		&& ((SBIE_INI_SETTING_REQ*)RequestBuf)->refresh == SBIE_INI_REFRESH_WITH_HASH) {
+		const auto* reply = reinterpret_cast<const SBIE_INI_REFRESH_RPL*>(rpl.Value());
+		m->SavedIniHash = QByteArray(reinterpret_cast<const char*>(reply->sha256), sizeof(reply->sha256));
+	}
 	if (status == 0)
 		return SB_OK;
 	if (status == STATUS_LOGON_NOT_GRANTED || status == STATUS_WRONG_PASSWORD) 
@@ -1273,6 +1309,11 @@ SB_STATUS CSbieAPI::SbieIniSet(const QString& Section, const QString& Setting, c
 	memset(req, 0, req_len);
 
 	req->refresh = bRefresh ? TRUE : FALSE;
+	if (bRefresh && QThread::currentThread() == thread()) {
+		m->SavedIniHash.clear();
+		if (m_IniReLoad)
+			req->refresh = SBIE_INI_REFRESH_WITH_HASH;
+	}
 
 	Section.toWCharArray(req->section); // fix-me: potential overflow
 	req->section[Section.length()] = L'\0';

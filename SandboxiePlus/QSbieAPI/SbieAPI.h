@@ -132,6 +132,7 @@ public:
 
 	// Config
 	virtual SB_STATUS		ReloadConfig(bool ReconfigureDrv = false) override;
+	virtual void			CommitIniChanges() override;
 	virtual SB_STATUS		ReloadCert() override;
 	virtual QString			SbieIniGet(const QString& Section, const QString& Setting, quint32 Index = 0, qint32* ErrCode = NULL, quint32* pType = NULL) override;
 	virtual QString			SbieIniGetEx(const QString& Section, const QString& Setting) override;

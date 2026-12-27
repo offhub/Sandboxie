@@ -2232,6 +2232,8 @@ void CSettingsWindow::SaveSettings()
 	theConf->SetValue("Options/WatchBoxSize", ui.chkMonitorSize->isChecked());
 
 	theConf->SetValue("Options/WatchIni", ui.chkWatchConfig->isChecked());
+	if (theAPI->IsConnected())
+		theAPI->WatchIni(true, ui.chkWatchConfig->isChecked());
 	if (m_SkipUACChanged)
 		SkipUacEnable(ui.chkSkipUAC->isChecked());
 

@@ -117,6 +117,16 @@ typedef struct tagSBIE_INI_GET_USER_RPL SBIE_INI_GET_USER_RPL;
 //---------------------------------------------------------------------------
 
 
+// Older services treat any nonzero refresh as TRUE and return just MSG_HEADER.
+#define SBIE_INI_REFRESH_WITH_HASH 3
+// Bound the optional work on the service and GUI threads. Larger files reload normally.
+#define SBIE_INI_HASH_LIMIT (16 * 1024 * 1024)
+
+typedef struct _SBIE_INI_REFRESH_RPL {
+    MSG_HEADER h;
+    UCHAR sha256[32];
+} SBIE_INI_REFRESH_RPL;
+
 struct tagSBIE_INI_SETTING_REQ
 {
     MSG_HEADER h;

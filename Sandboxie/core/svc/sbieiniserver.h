@@ -77,7 +77,7 @@ protected:
 
     ULONG SetOrTestPassword(MSG_HEADER *msg);
 
-    ULONG RefreshConf();
+    ULONG RefreshConf(struct _SBIE_INI_REFRESH_RPL *reply = nullptr);
 
     bool GetIniPath(WCHAR **IniPath, BOOLEAN *IsHomePath = NULL);
 
