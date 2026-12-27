@@ -1456,7 +1456,6 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
 
     wcscpy(TmpPath, IniPath);
     WCHAR *ptr = wcsrchr(TmpPath, L'.');
-    wsprintf(ptr, L"-%d.tmp", GetTickCount());
 
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
@@ -1509,13 +1508,24 @@ ULONG SbieIniServer::RefreshConf(SBIE_INI_REFRESH_RPL *reply)
     // A disappearing file is a conflict too. CREATE_NEW prevents a new file
     // appearing between the missing-file check and the first save.
     if (m_IniExists) {
-        if (!CopyFile(IniPath, TmpPath, TRUE)) {
-            if (GetLastError() == ERROR_FILE_NOT_FOUND)
+        const DWORD seed = GetTickCount();
+        DWORD error = ERROR_SUCCESS;
+        for (DWORD attempt = 0; attempt < 8; ++attempt) {
+            wsprintf(ptr, L"-%u.tmp", seed + attempt);
+            if (CopyFile(IniPath, TmpPath, TRUE)) {
+                backup = true;
+                break;
+            }
+            error = GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+                break;
+        }
+        if (!backup) {
+            if (error == ERROR_FILE_NOT_FOUND)
                 status = STATUS_REVISION_MISMATCH;
-            SbieApi_LogEx(m_session_id, 2322, L"[14 / %d]", GetLastError());
+            SbieApi_LogEx(m_session_id, 2322, L"[14 / %d]", error);
             goto finish;
         }
-        backup = true;
     }
 
     file = CreateFileW(IniPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
