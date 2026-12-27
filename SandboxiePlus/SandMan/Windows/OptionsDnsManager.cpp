@@ -2713,6 +2713,8 @@ private:
 			m_rules[i].hasLocalOverride = localOverride;
 		}
 		m_readOnlyStateDirty = false;
+		// Rule edits and reloads (including template assignments) converge here.
+		m_warningSource = -2;
 	}
 
 	QVector<QMap<QString, QStringList> > BuildDesiredLists() const
@@ -2955,6 +2957,18 @@ private:
 						warn(filter.index, COptionsWindow::tr("An exclusion for this pattern can bypass filtering before this rule is applied."));
 					if (literalProgram(filter.program) && actions.contains({ setting, { QString(), filter.pattern } }))
 						warn(filter.index, COptionsWindow::tr("This program-specific rule takes priority over the all-programs rule for the same pattern."));
+					// The runtime tries both spellings and compares match priority. Keep
+					// the original patterns distinct for duplicate and conflict checks.
+					static const QRegularExpression domainPattern("^[a-z0-9_*?.-]+$");
+					if (domainPattern.match(filter.pattern).hasMatch() && !filter.pattern.endsWith("..")) {
+						const QString alternate = filter.pattern.endsWith('.') ? filter.pattern.chopped(1) : filter.pattern + '.';
+						if (actions.contains({ setting, { filter.program, alternate } })
+							|| (literalProgram(filter.program) && actions.contains({ setting, { QString(), alternate } })))
+							warn(filter.index, COptionsWindow::tr("This rule can overlap with %1 because DNS filtering checks names with and without a trailing dot.").arg(alternate));
+						if (setting != "NetworkDnsFilterExclude"
+							&& (exclusions.contains({ filter.program, alternate }) || exclusions.contains({ QString(), alternate })))
+							warn(filter.index, COptionsWindow::tr("An exclusion for %1 can bypass this rule because DNS filtering checks names with and without a trailing dot.").arg(alternate));
+					}
 					if (!box || setting == "NetworkDnsFilter") continue;
 					const QString& program = filter.program;
 					const bool literal = literalProgram(program);
@@ -2991,7 +3005,10 @@ private:
 			UpdateButtons();
 			return;
 		}
-		const auto warnings = RuleWarnings(sourceFilter);
+		if (m_warningSource != sourceFilter) {
+			m_ruleWarnings = RuleWarnings(sourceFilter);
+			m_warningSource = sourceFilter;
+		}
 		const QIcon warningIcon = CSandMan::GetIcon("Warning");
 		const QString category = m_categoryFilter->currentData().toString();
 		const QString search = m_search->text().trimmed();
@@ -3022,9 +3039,9 @@ private:
 			const DnsManagerRule& rule = m_rules[ruleIndex];
 			const DnsManagerSource& source = m_sources[rule.source];
 			const bool selectedRule = sourceFilter >= 0 && rule.source == sourceFilter;
-			const bool selectedTemplate = sourceFilter >= 0 && m_showTemplates->isChecked()
+			const bool selectedTemplate = sourceFilter >= 0 && sourceFilter < m_sources.size() && m_showTemplates->isChecked()
 				&& source.key.startsWith("template:")
-				&& IsTemplateAssignedTo(sourceFilter, rule.source);
+				&& m_sources[sourceFilter].assignedTemplates.contains(rule.source);
 			if (sourceFilter >= 0 && !selectedRule
 				&& !(includeGlobalForSelectedBox && source.key == "global")
 				&& !selectedTemplate) continue;
@@ -3037,7 +3054,7 @@ private:
 				++readOnlyRules;
 			if (!rule.enabled)
 				++disabledRules;
-			const QString warning = warnings.value(ruleIndex).join("\n");
+			const QString warning = m_ruleWarnings.value(ruleIndex).join("\n");
 			if (m_warningsOnly->isChecked() && warning.isEmpty()) continue;
 			if (!m_showDisabled->isChecked() && !rule.enabled) continue;
 			if (!category.isEmpty() && DnsManagerCategory(rule.setting) != category) continue;
@@ -3809,6 +3826,8 @@ private:
 	bool m_loading = false;
 	bool m_refreshQueued = false;
 	bool m_readOnlyStateDirty = false;
+	int m_warningSource = -2;
+	QMap<int, QStringList> m_ruleWarnings;
 	quint64 m_rulesGeneration = 0;
 };
 

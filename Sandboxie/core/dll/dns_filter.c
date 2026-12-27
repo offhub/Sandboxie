@@ -1472,6 +1472,40 @@ static void DNS_AppendDefaultExclusionToken(WCHAR* buf, size_t buf_cch, const WC
     wcsncat(buf, token, buf_cch - len - 1);
 }
 
+typedef struct _DNS_RULE_BUFFER {
+    WCHAR local[256];
+    WCHAR* large;
+} DNS_RULE_BUFFER;
+
+// Reuse the larger buffer for the rest of this list. The returned row is
+// borrowed until the next query. Keep 16 WCHARs spare in either buffer.
+static WCHAR* DNS_ReadRule(const WCHAR* setting, ULONG* index, DNS_RULE_BUFFER* buffer)
+{
+    for (;;) {
+        WCHAR* row = buffer->large ? buffer->large : buffer->local;
+        ULONG capacity = buffer->large ? CONF_LINE_LEN : ARRAYSIZE(buffer->local) - 16;
+        NTSTATUS status = SbieApi_QueryConf(NULL, setting, *index, row, capacity * sizeof(WCHAR));
+        if (NT_SUCCESS(status))
+            return row;
+
+        if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW) {
+            if (status != STATUS_RESOURCE_NAME_NOT_FOUND)
+                DNS_LogRuleError(setting, *index, status);
+            return NULL;
+        }
+
+        if (!buffer->large) {
+            buffer->large = Dll_AllocTempEx((CONF_LINE_LEN + 16) * sizeof(WCHAR), TRUE);
+            if (buffer->large)
+                continue;
+            status = STATUS_NO_MEMORY;
+        }
+
+        DNS_LogRuleError(setting, *index, status);
+        ++(*index);
+    }
+}
+
 static void DNS_LoadExclusionRules(void)
 {
     DNS_EnsureDebugOptionsLoaded();
@@ -1486,16 +1520,14 @@ static void DNS_LoadExclusionRules(void)
         return;
     }
 
+    DNS_RULE_BUFFER buffer = { 0 };
     for (ULONG index = 0; ; ++index) {
-        WCHAR ex_buf[256];
-        NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilterExclude", index, ex_buf, sizeof(ex_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status)) {
-            DNS_LogRuleError(L"NetworkDnsFilterExclude", index, status);
+        WCHAR* conf_buf = DNS_ReadRule(L"NetworkDnsFilterExclude", &index, &buffer);
+        if (!conf_buf)
             break;
-        }
 
         ULONG level = (ULONG)-1;
-        const WCHAR* value = Config_MatchImageAndGetValueTagged(ex_buf, Dll_ImageName, &level);
+        const WCHAR* value = Config_MatchImageAndGetValueTagged(conf_buf, Dll_ImageName, &level);
         if (!value)
             continue;
 
@@ -1514,6 +1546,8 @@ static void DNS_LoadExclusionRules(void)
         DNS_LogExclusionInit(excl->image_name, value);
         DNS_ParseExclusionPatterns(excl, value, level);
     }
+    if (buffer.large)
+        Dll_Free(buffer.large);
 
     // Resolve tokens once before publishing the immutable lists.
     for (ULONG i = 0; i < DNS_ExclusionListCount; ++i) {
@@ -1551,14 +1585,11 @@ static void DNS_LoadExclusionRules(void)
 static BOOLEAN DNS_LoadFilterEntries(void)
 {
     BOOLEAN loaded = FALSE;
-    WCHAR conf_buf[256];
-
+    DNS_RULE_BUFFER buffer = { 0 };
     for (ULONG index = 0; ; ++index) {
-        NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilter", index, conf_buf, sizeof(conf_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status)) {
-            DNS_LogRuleError(L"NetworkDnsFilter", index, status);
+        WCHAR* conf_buf = DNS_ReadRule(L"NetworkDnsFilter", &index, &buffer);
+        if (!conf_buf)
             break;
-        }
 
         ULONG level = (ULONG)-1;
         const WCHAR* value = Config_MatchImageAndGetValue(conf_buf, Dll_ImageName, &level);
@@ -1709,6 +1740,8 @@ static BOOLEAN DNS_LoadFilterEntries(void)
         Dll_Free(mutable_value);
         loaded = TRUE;
     }
+    if (buffer.large)
+        Dll_Free(buffer.large);
 
     return loaded;
 }
@@ -1767,15 +1800,11 @@ static BOOLEAN DNS_ParseTypeFilterTag(
 
 static void DNS_LoadTypeFilterEntries(void)
 {
-    WCHAR conf_buf[256];
-
+    DNS_RULE_BUFFER buffer = { 0 };
     for (ULONG index = 0; ; ++index) {
-        NTSTATUS status = SbieApi_QueryConf(NULL, L"NetworkDnsFilterType", index,
-                                            conf_buf, sizeof(conf_buf) - 16 * sizeof(WCHAR));
-        if (!NT_SUCCESS(status)) {
-            DNS_LogRuleError(L"NetworkDnsFilterType", index, status);
+        WCHAR* conf_buf = DNS_ReadRule(L"NetworkDnsFilterType", &index, &buffer);
+        if (!conf_buf)
             break;
-        }
 
         ULONG level = (ULONG)-1;
         const WCHAR* value = Config_MatchImageAndGetValueTagged(conf_buf, Dll_ImageName, &level);
@@ -1785,7 +1814,11 @@ static void DNS_LoadTypeFilterEntries(void)
         const WCHAR* domain = NULL;
         ULONG domain_len = 0;
         const WCHAR* options = SbieDll_GetTagValue(value, NULL, &domain, &domain_len, L';');
-        if (!domain || domain_len == 0 || domain_len >= 256 || !options)
+        if (domain_len >= 256) {
+            DNS_LogRuleError(L"NetworkDnsFilterType", index, STATUS_NAME_TOO_LONG);
+            continue;
+        }
+        if (!domain || domain_len == 0 || !options)
             continue;
 
         WCHAR domain_buf[256];
@@ -1815,6 +1848,8 @@ static void DNS_LoadTypeFilterEntries(void)
         List_Insert_After(&DNS_TypeFilterList, NULL, pattern);
         DNS_LogConfigTypeFilterApplied(domain_buf, L"", type_filter->type_count, 1, type_filter->has_wildcard);
     }
+    if (buffer.large)
+        Dll_Free(buffer.large);
 }
 
 _FX void DNS_InitFilterRules(void)

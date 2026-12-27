@@ -330,6 +330,8 @@ typedef struct _DOH_PENDING_QUERY {
     USHORT QType;               // Query type (A/AAAA)
     HANDLE Event;               // Event signaled when query completes
     ULONG QueryKey;
+    ULONGLONG Deadline;         // Shared by all callers, including late arrivals.
+    const DOH_RESULT* Publishing; // Owner's result during cache insertion, read only under the lock.
     DOH_RESULT* Result;         // Allocated only when a second caller joins.
     LONG References;            // Owner and attached waiters, under g_DohPendingLock.
     BOOLEAN Completed;
@@ -420,8 +422,8 @@ typedef struct _DOH_PROTOCOL_SELECTION {
 
 static BOOLEAN EncDns_ParseUrlToServer(const WCHAR* url, DOH_SERVER* server);
 static BOOLEAN EncDns_LoadBackends(void);
-static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out);
-static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt);
+static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ULONGLONG queryDeadline);
+static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ULONGLONG queryDeadline, ENCDNS_ATTEMPT* attempt);
 static BOOLEAN DoH_HttpRequest_WinHttp(DOH_SERVER* server, CHAR http3Mode, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt);
 
 // Helper functions for DoH_HttpRequest_WinHttp decomposition
@@ -767,9 +769,48 @@ static void DoH_ReleasePooledConnection(HINTERNET hConnect, BOOLEAN shouldClose)
 // When multiple threads request the same domain simultaneously:
 // 1. First thread creates pending entry and performs HTTP request
 // 2. Other threads find pending entry and wait on its event
-// 3. First thread completes, signals event, stores result in cache
-// 4. Waiting threads wake up and read from cache
+// 3. The owner publishes the result under the pending lock before signaling.
+// 4. Waiters use their reference to read the shared result.
 //---------------------------------------------------------------------------
+
+static ULONGLONG EncDns_QueryDeadline(void)
+{
+    // WinHTTP limits resolve, connect, send and receive separately. DoQ has
+    // separate connect and query waits. Bound large server lists to one minute.
+    const DWORD http = 4 * DOH_HTTP_TIMEOUT_MS;
+    const DWORD quic = DOQ_CONNECT_TIMEOUT_MS + DOQ_QUERY_TIMEOUT_MS;
+    ULONGLONG budget = DOH_SEMAPHORE_TIMEOUT_MS;
+    for (ULONG i = 0; i < g_DohConfigLineCount; ++i) {
+        const DOH_CONFIG_LINE* line = &g_DohConfigLines[i];
+        for (ULONG j = 0; j < line->ServerCount; ++j) {
+            const DOH_SERVER* server = &line->Servers[j];
+            if (server->ProtocolMode == ENCRYPTED_DNS_MODE_AUTO)
+                budget += 3 * http + (server->HttpOnlyAuto ? 0 : quic);
+            else
+                budget += server->ProtocolMode == ENCRYPTED_DNS_MODE_DOQ ? quic : http;
+        }
+    }
+    return GetTickCount64() + (budget < 60000 ? budget : 60000);
+}
+
+static DWORD EncDns_RemainingMs(ULONGLONG deadline)
+{
+    ULONGLONG now = GetTickCount64();
+    return now < deadline ? (DWORD)(deadline - now) : 0;
+}
+
+static void EncDns_SetWaitFailure(const WCHAR* domain, USHORT qtype, ULONG queryKey, DOH_RESULT* result)
+{
+    // Raw socket callers need a wire error as well as the parsed status.
+    memset(result, 0, sizeof(*result));
+    result->ProtocolUsed = ENCRYPTED_DNS_MODE_AUTO;
+    result->Success = TRUE;
+    result->Status = DNS_RCODE_SERVFAIL;
+    USHORT flags = (USHORT)(DNS_FLAG_QR_RESPONSE | DNS_FLAG_RA | DNS_RCODE_SERVFAIL |
+        (queryKey & (DNS_FLAG_RD | DNS_FLAG_CD)));
+    result->RawResponseLen = DNS_WireBuildQuery(domain, qtype, 0, flags, FALSE, 0, 0,
+        FALSE, result->RawResponse, sizeof(result->RawResponse));
+}
 
 // Find existing pending query or atomically create a new one.
 // This merged find-or-create prevents a TOCTOU race where two threads both
@@ -779,7 +820,7 @@ static void DoH_ReleasePooledConnection(HINTERNET hConnect, BOOLEAN shouldClose)
 //          *pCreated set to TRUE if caller created (and must perform HTTP request)
 //          *pCreated set to FALSE if entry already existed (caller should wait)
 //          NULL if table full or not initialized
-static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, USHORT qtype, ULONG queryKey, BOOLEAN* pCreated)
+static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, USHORT qtype, ULONG queryKey, ULONGLONG deadline, BOOLEAN* pCreated)
 {
     if (!InterlockedCompareExchange(&g_DohPendingLockValid, 0, 0))
         return NULL;
@@ -823,6 +864,7 @@ static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, U
             g_DohPendingQueries[i].QType = qtype;
             g_DohPendingQueries[i].Event = hEvent;
             g_DohPendingQueries[i].QueryKey = queryKey;
+            g_DohPendingQueries[i].Deadline = deadline;
             g_DohPendingQueries[i].References = 1;
             g_DohPendingQueries[i].Completed = FALSE;
             g_DohPendingQueries[i].Valid = TRUE;
@@ -848,9 +890,12 @@ static DOH_PENDING_QUERY* EncDns_FindOrCreatePendingQuery(const WCHAR* domain, U
 }
 
 // Complete pending query and signal all waiters
-static void EncDns_CompletePendingQuery(DOH_PENDING_QUERY* pending, const DOH_RESULT* result)
+static void EncDns_CompletePendingQuery(DOH_PENDING_QUERY* pending, DOH_RESULT* result)
 {
     EnterCriticalSection(&g_DohPendingLock);
+    if (!pending->Publishing && !EncDns_RemainingMs(pending->Deadline))
+        EncDns_SetWaitFailure(pending->Domain, pending->QType, pending->QueryKey, result);
+    pending->Publishing = NULL;
     if (pending->Result)
         memcpy(pending->Result, result, sizeof(*result));
     pending->Completed = TRUE;
@@ -3428,7 +3473,7 @@ static BOOLEAN EncDns_TryProtocol(DOH_SERVER* server, ENCRYPTED_DNS_MODE mode,
 //   - AUTO: Tries DoQ -> DoH3 -> DoH2 -> DoH with fallback and backoff
 //---------------------------------------------------------------------------
 
-static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ENCDNS_ATTEMPT* attempt)
+static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ULONGLONG queryDeadline, ENCDNS_ATTEMPT* attempt)
 {
     ENCRYPTED_DNS_MODE tryMode;
     
@@ -3546,6 +3591,8 @@ static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, U
                 SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
             }
             
+            if (!EncDns_RemainingMs(queryDeadline))
+                return FALSE;
             // Try this protocol
             ENCRYPTED_DNS_MODE used = ENCRYPTED_DNS_MODE_AUTO;
             *attempt = ENCDNS_ATTEMPTED;
@@ -3601,6 +3648,8 @@ static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, U
     {
         ENCRYPTED_DNS_MODE used = ENCRYPTED_DNS_MODE_AUTO;
         *attempt = ENCDNS_ATTEMPTED;
+        if (!EncDns_RemainingMs(queryDeadline))
+            return FALSE;
         BOOLEAN ok = EncDns_TryProtocol(server, server->ProtocolMode, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, &used, attempt);
         if (ok && protocol_used_out)
             *protocol_used_out = used;
@@ -3612,7 +3661,7 @@ static BOOLEAN EncDns_RequestToServer(DOH_SERVER* server, const WCHAR* domain, U
 // EncDns_Request - Make request with multi-server failover
 //---------------------------------------------------------------------------
 
-static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out)
+static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, const ENCRYPTED_DNS_QUERY_OPTIONS* options, BYTE* response, DWORD response_size, DWORD* bytes_read, ENCRYPTED_DNS_MODE* protocol_used_out, ULONGLONG queryDeadline)
 {
     ULONGLONG now = GetTickCount64();
     ULONG attempts = 0;
@@ -3638,6 +3687,8 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
     // Try servers with failover
     while (attempts < max_attempts) {
         now = GetTickCount64();
+        if (now >= queryDeadline)
+            return FALSE;
         server = EncDns_SelectServer(now, &visited);
         if (!server)
             break;
@@ -3670,7 +3721,7 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
 
         ENCRYPTED_DNS_MODE used = ENCRYPTED_DNS_MODE_AUTO;
         ENCDNS_ATTEMPT attempt = ENCDNS_SKIPPED;
-        if (EncDns_RequestToServer(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, &used, &attempt)) {
+        if (EncDns_RequestToServer(server, domain, qtype, dnssec_ok, options, response, response_size, bytes_read, &used, queryDeadline, &attempt)) {
             if (protocol_used_out)
                 *protocol_used_out = used;
             EnterCriticalSection(&g_DohConfigLock);
@@ -3687,6 +3738,8 @@ static BOOLEAN EncDns_Request(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_
             return TRUE;
         }
 
+        if (!EncDns_RemainingMs(queryDeadline))
+            return FALSE;
         if (attempt == ENCDNS_FORBIDDEN) {
             // A duplicate endpoint under another protocol must not retry the refusal.
             visited.refused = TRUE;
@@ -4123,7 +4176,7 @@ static BOOLEAN DoH_ParseJsonResponse(const WCHAR* json, DOH_RESULT* pResult)
 //   8. Parse response and extract IP addresses
 //   9. Cache successful response (300s TTL)
 //  10. Signal pending waiters, release semaphore
-//  11. Return synthetic NOERROR+NODATA on any error (graceful fallback)
+//  11. Return uncached SERVFAIL on wait failure or deadline expiry
 //
 // Return: TRUE if query completed (success or graceful error)
 //         FALSE if critical error (should not happen in normal operation)
@@ -4208,7 +4261,8 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     // If so, wait for it; otherwise create a new entry under the same lock
     // to prevent TOCTOU races between find and create.
     //
-    pending = EncDns_FindOrCreatePendingQuery(domain, qtype, queryKey, &isQuerier);
+    ULONGLONG deadline = EncDns_QueryDeadline();
+    pending = EncDns_FindOrCreatePendingQuery(domain, qtype, queryKey, deadline, &isQuerier);
     if (pending && !isQuerier) {
         // Another thread is already querying this domain - wait for it
         if (DNS_DebugFlag && !DNS_ShouldSuppressLogTagged(domain, DNS_ENCDNS_LOG_TAG)) {
@@ -4217,12 +4271,18 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
             SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
         }
 
-        // Allow for queueing and sequential encrypted transport attempts.
-        const DWORD timeout = DOH_SEMAPHORE_TIMEOUT_MS + 2 * DOH_HTTP_TIMEOUT_MS + ENCRYPTED_DNS_QUIC_TIMEOUT_MS;
-        waitResult = WaitForSingleObject(pending->Event, timeout);
+        do {
+            waitResult = WaitForSingleObject(pending->Event, EncDns_RemainingMs(pending->Deadline));
+        } while (waitResult == WAIT_TIMEOUT && EncDns_RemainingMs(pending->Deadline));
         DWORD error = waitResult == WAIT_FAILED ? GetLastError() : 0;
-        if (waitResult == WAIT_OBJECT_0) {
-            memcpy(pResult, pending->Result, sizeof(*pResult));
+        // The owner may have published just before the deadline but not signaled yet.
+        EnterCriticalSection(&g_DohPendingLock);
+        const DOH_RESULT* ready = pending->Completed ? pending->Result : pending->Publishing;
+        BOOLEAN completed = ready != NULL;
+        if (completed)
+            memcpy(pResult, ready, sizeof(*pResult));
+        LeaveCriticalSection(&g_DohPendingLock);
+        if (completed) {
             EncDns_ReleaseWaiter(pending);
             return TRUE;
         }
@@ -4233,11 +4293,7 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
                 waitResult == WAIT_TIMEOUT ? L"timed out" : L"wait failed", domain, DNS_GetTypeName(qtype), error);
             SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
         }
-        // The owner may still complete. Never cache a waiter's local failure.
-        pResult->Success = TRUE;
-        pResult->Status = 0;
-        pResult->AnswerCount = 0;
-        pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
+        EncDns_SetWaitFailure(domain, qtype, queryKey, pResult);
         return TRUE;
     }
 
@@ -4252,20 +4308,16 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     // Wait for semaphore slot before making HTTP request.
     //
     if (g_DohQuerySemaphore) {
-        waitResult = WaitForSingleObject(g_DohQuerySemaphore, DOH_SEMAPHORE_TIMEOUT_MS);
+        DWORD remaining = EncDns_RemainingMs(deadline);
+        waitResult = WaitForSingleObject(g_DohQuerySemaphore,
+            remaining < DOH_SEMAPHORE_TIMEOUT_MS ? remaining : DOH_SEMAPHORE_TIMEOUT_MS);
         if (waitResult != WAIT_OBJECT_0) {
-            // Timeout waiting for semaphore - too many concurrent queries
-            // This indicates DoH server is slow or there are >2 concurrent queries
             if (DNS_TraceFlag) {
                 WCHAR msg[512];
-                Sbie_snwprintf(msg, 512, L"[EncDns] Semaphore timeout for %s - encrypted DNS backend overloaded or slow (falling back to empty response)", domain);
+                Sbie_snwprintf(msg, 512, L"[EncDns] Semaphore wait failed for %s (result=%lu)", domain, waitResult);
                 SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
             }
-            pResult->Success = TRUE;
-            pResult->Status = 0;
-            pResult->AnswerCount = 0;
-            pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-            EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
+            EncDns_SetWaitFailure(domain, qtype, queryKey, pResult);
             if (pending) {
                 EncDns_CompletePendingQuery(pending, pResult);
                 EncDns_ReleaseWaiter(pending);
@@ -4284,49 +4336,40 @@ _FX BOOLEAN DoH_Query(const WCHAR* domain, USHORT qtype, BOOLEAN dnssec_ok, cons
     }
 
     ENCRYPTED_DNS_MODE protocolUsed = ENCRYPTED_DNS_MODE_AUTO;
-    if (!EncDns_Request(domain, qtype, dnssec_ok, options, response, sizeof(response), &bytes_read, &protocolUsed)) {
-        InterlockedDecrement(&g_DohActiveQueries);
-        EncDns_SetInQuery(FALSE);
-        if (g_DohQuerySemaphore) ReleaseSemaphore(g_DohQuerySemaphore, 1, NULL);
-        pResult->Success = TRUE;
-        pResult->Status = 0;
-        pResult->AnswerCount = 0;
-        pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
-        if (pending) {
-            EncDns_CompletePendingQuery(pending, pResult);
-            EncDns_ReleaseWaiter(pending);
-        }
-        return TRUE;
-    }
-
+    BOOLEAN received = EncDns_Request(domain, qtype, dnssec_ok, options, response,
+        sizeof(response), &bytes_read, &protocolUsed, deadline);
     pResult->ProtocolUsed = protocolUsed;
-
-    // Parse binary DNS wire format response
-    if (!EncDns_ParseDnsResponse(response, (int)bytes_read, domain, qtype, pResult, &negative)) {
-        InterlockedDecrement(&g_DohActiveQueries);
-        EncDns_SetInQuery(FALSE);
-        if (g_DohQuerySemaphore) ReleaseSemaphore(g_DohQuerySemaphore, 1, NULL);
+    BOOLEAN parsed = received && EncDns_ParseDnsResponse(response, (int)bytes_read, domain, qtype, pResult, &negative);
+    if (!parsed) {
+        memset(pResult, 0, sizeof(*pResult));
+        pResult->ProtocolUsed = protocolUsed;
         pResult->Success = TRUE;
-        pResult->Status = 0;
-        pResult->AnswerCount = 0;
         pResult->TTL = ENCRYPTED_DNS_FAILED_TTL;
-        EncDns_CacheStore(domain, qtype, queryKey, pResult, TRUE, FALSE, FALSE);
-        if (pending) {
-            EncDns_CompletePendingQuery(pending, pResult);
-            EncDns_ReleaseWaiter(pending);
-        }
-        return TRUE;
     }
 
     InterlockedDecrement(&g_DohActiveQueries);
     EncDns_SetInQuery(FALSE);
-
-    // Keep DNS errors distinct from transport failures and authoritative negatives.
-    EncDns_CacheStore(domain, qtype, queryKey, pResult, pResult->Status != 0 && !negative, FALSE, negative);
-
-    // Release semaphore and signal pending waiters
     if (g_DohQuerySemaphore) ReleaseSemaphore(g_DohQuerySemaphore, 1, NULL);
+
+    // Synchronous transport calls can finish late. Never cache a late reply.
+    if (pending)
+        EnterCriticalSection(&g_DohPendingLock);
+    BOOLEAN timely = EncDns_RemainingMs(deadline) != 0;
+    if (pending) {
+        // Keep the entry joinable until cache insertion finishes. A waiter at
+        // its deadline can copy the committed result before the event is set.
+        if (timely)
+            pending->Publishing = pResult;
+        LeaveCriticalSection(&g_DohPendingLock);
+    }
+    if (timely) {
+        EncDns_CacheStore(domain, qtype, queryKey, pResult, !parsed || (pResult->Status != 0 && !negative), FALSE, negative);
+    } else {
+        if (!pending)
+            EncDns_SetWaitFailure(domain, qtype, queryKey, pResult);
+        if (DNS_TraceFlag || DNS_DebugFlag)
+            SbieApi_MonitorPutMsg(MONITOR_DNS, L"[EncDns] Query deadline expired");
+    }
     if (pending) {
         EncDns_CompletePendingQuery(pending, pResult);
         EncDns_ReleaseWaiter(pending);

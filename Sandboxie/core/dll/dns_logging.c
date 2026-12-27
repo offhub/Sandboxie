@@ -1994,6 +1994,7 @@ _FX void DNS_LogExclusionInit(const WCHAR* image_name, const WCHAR* value)
     else
         Sbie_snwprintf(msg, 512, L"DNS Exclusion Init: Global, Patterns='%s'", value);
 
+    msg[ARRAYSIZE(msg) - 1] = L'\0';
     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
 }
 
@@ -2484,6 +2485,12 @@ _FX void DNS_LogRuleError(const WCHAR* setting, ULONG index, NTSTATUS status)
     WCHAR msg[192];
     if (status == STATUS_SUCCESS)
         Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: invalid redirect address ignored", setting, index + 1);
+    else if (status == STATUS_BUFFER_TOO_SMALL || status == STATUS_BUFFER_OVERFLOW)
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: oversized rule skipped", setting, index + 1);
+    else if (status == STATUS_NAME_TOO_LONG)
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: domain too long, rule skipped", setting, index + 1);
+    else if (status == STATUS_NO_MEMORY)
+        Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: no memory for larger rule buffer, rule skipped", setting, index + 1);
     else
         Sbie_snwprintf(msg, ARRAYSIZE(msg), L"DNS: %s entry %lu: reading stopped (0x%08X)", setting, index + 1, status);
     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
