@@ -781,7 +781,7 @@ _FX void DNS_GetFilterRuleData(
     if (!aux || !*aux)
         return;
 
-    DNS_FILTER_AUX* filter_aux = (DNS_FILTER_AUX*)(*aux);
+    const DNS_FILTER_AUX* filter_aux = (const DNS_FILTER_AUX*)(*aux);
     if (pEntries)
         *pEntries = filter_aux->ip_entries;
 }
@@ -1584,6 +1584,8 @@ static void DNS_LoadExclusionRules(void)
 
 static BOOLEAN DNS_LoadFilterEntries(void)
 {
+    // A block needs a non-null aux, but every block has the same empty address list.
+    static const DNS_FILTER_AUX block_aux = { NULL };
     BOOLEAN loaded = FALSE;
     DNS_RULE_BUFFER buffer = { 0 };
     for (ULONG index = 0; ; ++index) {
@@ -1592,37 +1594,26 @@ static BOOLEAN DNS_LoadFilterEntries(void)
             break;
 
         ULONG level = (ULONG)-1;
-        const WCHAR* value = Config_MatchImageAndGetValue(conf_buf, Dll_ImageName, &level);
+        // The pattern and addresses are copied before DNS_ReadRule reuses this row.
+        WCHAR* value = Config_MatchImageAndGetValue(conf_buf, Dll_ImageName, &level);
         if (!value)
             continue;
 
-        size_t vlen = wcslen(value);
-        WCHAR* mutable_value = (WCHAR*)Dll_Alloc((vlen + 1) * sizeof(WCHAR));
-        if (!mutable_value)
-            continue;
-
-        wcscpy(mutable_value, value);
-
-        WCHAR* domain_ip = wcschr(mutable_value, L':');
+        WCHAR* domain_ip = wcschr(value, L':');
         if (domain_ip)
             *domain_ip++ = L'\0';
 
-        if (!mutable_value[0]) {
-            Dll_Free(mutable_value);
+        if (!value[0])
             continue;
-        }
 
-        PATTERN* pat = Pattern_Create(Dll_Pool, mutable_value, TRUE, level);
-        if (!pat) {
-            Dll_Free(mutable_value);
+        PATTERN* pat = Pattern_Create(Dll_Pool, value, TRUE, level);
+        if (!pat)
             continue;
-        }
 
         if (domain_ip) {
             LIST* entries = (LIST*)Dll_Alloc(sizeof(LIST));
             if (!entries) {
                 Pattern_Free(pat);
-                Dll_Free(mutable_value);
                 continue;
             }
 
@@ -1713,7 +1704,6 @@ static BOOLEAN DNS_LoadFilterEntries(void)
                 }
                 Dll_Free(entries);
                 Pattern_Free(pat);
-                Dll_Free(mutable_value);
                 continue;
             }
 
@@ -1722,22 +1712,10 @@ static BOOLEAN DNS_LoadFilterEntries(void)
             PVOID* aux = Pattern_Aux(pat);
             *aux = filter_aux;
         } else {
-            // Block mode (no IPs) - create aux with NULL ip_entries
-            DNS_FILTER_AUX* filter_aux = (DNS_FILTER_AUX*)Dll_Alloc(sizeof(DNS_FILTER_AUX));
-            if (!filter_aux) {
-                Pattern_Free(pat);
-                Dll_Free(mutable_value);
-                continue;
-            }
-
-            filter_aux->ip_entries = NULL;
-
-            PVOID* aux = Pattern_Aux(pat);
-            *aux = filter_aux;
+            *Pattern_Aux(pat) = (PVOID)&block_aux;
         }
 
         List_Insert_After(&DNS_FilterList, NULL, pat);
-        Dll_Free(mutable_value);
         loaded = TRUE;
     }
     if (buffer.large)
