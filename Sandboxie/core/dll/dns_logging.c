@@ -2367,6 +2367,17 @@ _FX void DNS_LogConfigNegatedType(const WCHAR* type, const WCHAR* domain)
     SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
 }
 
+_FX void DNS_LogTypeLimit(ULONG index)
+{
+    if (!DNS_TraceFlag)
+        return;
+
+    WCHAR msg[192];
+    Sbie_snwprintf(msg, ARRAYSIZE(msg), L"NetworkDnsFilterType entry %lu: extra types ignored (limit %u per filter or exemption list)",
+        index + 1, (unsigned)(MAX_DNS_TYPE_FILTERS - 1));
+    SbieApi_MonitorPutMsg(MONITOR_DNS, msg);
+}
+
 _FX void DNS_LogConfigInvalidType(const WCHAR* type, const WCHAR* domain)
 {
     if (!DNS_TraceFlag)

@@ -51,8 +51,11 @@
 #include <functional>
 #include <utility>
 
-// QueryConf reserves 16 WCHARs of the 256-character buffer and a terminating NUL.
-static constexpr int DnsFilterMaxLength = 239;
+// The driver requires the complete key=value line to be shorter than CONF_LINE_LEN.
+static int DnsFilterMaxLength(const QString& key)
+{
+	return 1999 - int(key.size()) - 1;
+}
 
 namespace {
 
@@ -1080,8 +1083,8 @@ public:
 	CDnsManagerRuleDialog(const QString& setting, const QString& rawValue,
 		const QStringList& groups, const QStringList& programs,
 		const QStringList& domains, const QStringList& addresses,
-		const QList<DnsManagerPreset>& customPresets, QWidget* parent = NULL)
-		: QDialog(parent), m_setting(setting), m_domains(domains),
+		const QList<DnsManagerPreset>& customPresets, QWidget* parent = NULL, bool enabled = true)
+		: QDialog(parent), m_setting(setting), m_ruleEnabled(enabled), m_domains(domains),
 		m_addresses(addresses), m_customPresets(customPresets)
 	{
 		setWindowTitle(COptionsWindow::tr("DNS Setting"));
@@ -1699,9 +1702,9 @@ private:
 			return false;
 		}
 		if (m_setting == "NetworkDnsFilter")
-			return COptionsWindow::ValidateDnsFilter(raw, m_domain->text().trimmed(), SplitLines(m_filterIps->toPlainText()), error);
+			return COptionsWindow::ValidateDnsFilter(raw, m_domain->text().trimmed(), SplitLines(m_filterIps->toPlainText()), error, m_ruleEnabled);
 		const int maxLength = m_setting == "EncryptedDnsServer" ? 1007
-			: (m_setting == "NetworkDnsFilterType" || m_setting == "NetworkDnsFilterExclude") ? DnsFilterMaxLength : 0;
+			: (m_setting == "NetworkDnsFilterType" || m_setting == "NetworkDnsFilterExclude") ? DnsFilterMaxLength(m_setting + (m_ruleEnabled ? "" : "Disabled")) : 0;
 		if (maxLength && raw.size() > maxLength) {
 			if (error) *error = COptionsWindow::tr("This setting supports at most %1 characters, including the process selector and tags. Shorten the value before saving.").arg(maxLength);
 			return false;
@@ -1714,25 +1717,27 @@ private:
 			}
 		}
 		if (m_setting == "NetworkDnsFilterType") {
+			if (m_typeDomain->text().trimmed().size() > 255) {
+				if (error) *error = COptionsWindow::tr("A DNS record type rule supports a domain pattern of at most 255 characters.");
+				return false;
+			}
 			QStringList positive = SplitLines(m_typeCustomAllowed->text());
 			QStringList negative = SplitLines(m_typeCustomDenied->text());
 			for (int i = 0; i < m_typeAllowed->count(); ++i)
 				if (m_typeAllowed->item(i)->checkState() == Qt::Checked) positive.append(m_typeAllowed->item(i)->text());
 			for (int i = 0; i < m_typeDenied->count(); ++i)
 				if (m_typeDenied->item(i)->checkState() == Qt::Checked) negative.append(m_typeDenied->item(i)->text());
-			const int positiveCount = positive.size();
-			const int negativeCount = negative.size();
-			if (positiveCount == 0 && negativeCount == 0) {
+			if (positive.isEmpty() && negative.isEmpty()) {
 				if (error) *error = COptionsWindow::tr("Select at least one type to filter or exempt.");
 				return false;
 			}
-			if (positiveCount > 31 || negativeCount > 31) {
-				if (error) *error = COptionsWindow::tr("A rule can contain at most 31 types to filter and 31 types to exempt.");
+			if (positive.size() - positive.count("*") > 31 || negative.size() - negative.count("*") > 31) {
+				if (error) *error = COptionsWindow::tr("A rule can contain at most 31 types to filter and 31 types to exempt, excluding wildcards.");
 				return false;
 			}
 			QSet<QString> selectedTypes;
 			foreach (const QString& type, positive + negative) {
-				if (type.startsWith('!') || !DnsManagerValidType(type)) {
+				if (type.size() + (negative.contains(type) ? 1 : 0) >= 64 || type.startsWith('!') || !DnsManagerValidType(type)) {
 					if (error) *error = COptionsWindow::tr("Enter a type code without !. Use Types to exempt for types to exclude.");
 					return false;
 				}
@@ -1852,6 +1857,7 @@ private:
 	}
 
 	QString m_setting;
+	bool m_ruleEnabled;
 	QStringList m_domains;
 	QStringList m_addresses;
 	QList<DnsManagerPreset> m_customPresets;
@@ -2083,7 +2089,12 @@ public:
 			[this](const QString&) { RefreshTree(); UpdateButtons(); });
 		connect(m_categoryFilter, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
 			this, [this](int) { RefreshTree(); });
-		connect(m_search, &QLineEdit::textChanged, this, [this](const QString&) { RefreshTree(); });
+		m_searchTimer.setSingleShot(true);
+		connect(&m_searchTimer, &QTimer::timeout, this, [this]() { RefreshTree(); });
+		connect(m_search, &QLineEdit::textChanged, this, [this](const QString& text) {
+			if (text.isEmpty()) RefreshTree();
+			else m_searchTimer.start(200);
+		});
 		connect(m_showDisabled, &QCheckBox::toggled, this, [this](bool checked) {
 			if (theConf) theConf->SetValue(kDnsManagerShowDisabledKey, checked);
 			RefreshTree();
@@ -2715,6 +2726,7 @@ private:
 		m_readOnlyStateDirty = false;
 		// Rule edits and reloads (including template assignments) converge here.
 		m_warningSource = -2;
+		m_ruleOrder.clear();
 	}
 
 	QVector<QMap<QString, QStringList> > BuildDesiredLists() const
@@ -2906,8 +2918,8 @@ private:
 			QMap<QPair<QString, Selector>, QMap<QString, int>> actions;
 			QSet<Selector> exclusions;
 			QSet<QString> basePrograms;
-			QSet<Selector> baseDomains;
-			QSet<QString> allDomains;
+			QMap<Selector, bool> baseDomains;
+			QMap<QString, bool> allDomains;
 			// Empty keys include selectors or patterns whose overlap is uncertain.
 			auto literalDomain = [](QString pattern) {
 				static const QRegularExpression exact("^[a-z0-9_.-]+$");
@@ -2923,8 +2935,10 @@ private:
 						const QString program = literalProgram(filter.program) ? filter.program : QString();
 						basePrograms.insert(program);
 						const QString domain = literalDomain(filter.pattern);
-						baseDomains.insert({ program, domain });
-						allDomains.insert(domain);
+						// An uncertain selector or pattern may cover a redirect. Warn only if none can apply.
+						const bool redirect = !filter.action.isEmpty();
+						baseDomains[{ program, domain }] |= redirect;
+						allDomains[domain] |= redirect;
 					}
 					else if (rule.setting == "NetworkDnsFilterExclude")
 						exclusions.insert(selector);
@@ -2979,12 +2993,29 @@ private:
 					}
 					else if (setting == "NetworkDnsFilterType") {
 						const QString domain = literalDomain(filter.pattern);
-						const bool possible = literal
-							? baseDomains.contains({ program, domain }) || baseDomains.contains({ program, QString() })
-								|| baseDomains.contains({ QString(), domain }) || baseDomains.contains({ QString(), QString() })
-							: allDomains.contains(domain) || allDomains.contains(QString());
-						if (!domain.isEmpty() && !possible)
+						if (domain.isEmpty()) continue;
+						bool possible = false;
+						bool redirect = false;
+						auto check = [&](const auto& coverage, const auto& key) {
+							auto it = coverage.constFind(key);
+							if (it == coverage.constEnd()) return;
+							possible = true;
+							redirect |= it.value();
+						};
+						if (literal) {
+							check(baseDomains, Selector(program, domain));
+							check(baseDomains, Selector(program, QString()));
+							check(baseDomains, Selector(QString(), domain));
+							check(baseDomains, Selector());
+						}
+						else {
+							check(allDomains, domain);
+							check(allDomains, QString());
+						}
+						if (!possible)
 							warn(filter.index, COptionsWindow::tr("No enabled NetworkDnsFilter covers this domain for the selected programs."));
+						else if (!redirect)
+							warn(filter.index, COptionsWindow::tr("Only blocking rules can match this domain. Record type restrictions apply only to redirects."));
 					}
 				}
 			}
@@ -2992,8 +3023,29 @@ private:
 		return warnings;
 	}
 
+	const QVector<int>& RuleOrder()
+	{
+		if (!m_ruleOrder.isEmpty()) return m_ruleOrder;
+		for (int i = 0; i < m_rules.size(); ++i)
+			m_ruleOrder.append(i);
+		std::sort(m_ruleOrder.begin(), m_ruleOrder.end(), [this](int leftIndex, int rightIndex) {
+			const DnsManagerRule& left = m_rules[leftIndex];
+			const DnsManagerRule& right = m_rules[rightIndex];
+			if (left.source != right.source) return left.source < right.source;
+			const int leftSetting = left.blockDns ? kDnsManagerSettings.size() : kDnsManagerSettings.indexOf(left.setting);
+			const int rightSetting = right.blockDns ? kDnsManagerSettings.size() : kDnsManagerSettings.indexOf(right.setting);
+			if (leftSetting != rightSetting) return leftSetting < rightSetting;
+			if (left.enabled != right.enabled) return left.enabled;
+			const int leftOrder = left.enabled ? left.enabledOrder : left.disabledOrder;
+			const int rightOrder = right.enabled ? right.enabledOrder : right.disabledOrder;
+			return leftOrder == rightOrder ? leftIndex < rightIndex : leftOrder < rightOrder;
+		});
+		return m_ruleOrder;
+	}
+
 	void RefreshTree()
 	{
+		m_searchTimer.stop();
 		m_loading = true;
 		if (m_readOnlyStateDirty)
 			RefreshReadOnlyOverrideStates();
@@ -3016,21 +3068,7 @@ private:
 			&& sourceFilter < m_sources.size()
 			&& m_sources[sourceFilter].key.startsWith("box:")
 			&& m_showGlobal->isChecked();
-		QVector<int> ruleOrder;
-		for (int i = 0; i < m_rules.size(); ++i)
-			ruleOrder.append(i);
-		std::sort(ruleOrder.begin(), ruleOrder.end(), [this](int leftIndex, int rightIndex) {
-			const DnsManagerRule& left = m_rules[leftIndex];
-			const DnsManagerRule& right = m_rules[rightIndex];
-			if (left.source != right.source) return left.source < right.source;
-			const int leftSetting = left.blockDns ? kDnsManagerSettings.size() : kDnsManagerSettings.indexOf(left.setting);
-			const int rightSetting = right.blockDns ? kDnsManagerSettings.size() : kDnsManagerSettings.indexOf(right.setting);
-			if (leftSetting != rightSetting) return leftSetting < rightSetting;
-			if (left.enabled != right.enabled) return left.enabled;
-			const int leftOrder = left.enabled ? left.enabledOrder : left.disabledOrder;
-			const int rightOrder = right.enabled ? right.enabledOrder : right.disabledOrder;
-			return leftOrder == rightOrder ? leftIndex < rightIndex : leftOrder < rightOrder;
-		});
+		const QVector<int>& ruleOrder = RuleOrder();
 		int totalRules = 0;
 		int readOnlyRules = 0;
 		int disabledRules = 0;
@@ -3522,7 +3560,7 @@ private:
 			return;
 		if (rule.blockDns || !m_sources[rule.source].writable) return;
 		CDnsManagerRuleDialog* dialog = new CDnsManagerRuleDialog(rule.setting, rule.value, m_groups, m_programs,
-			m_domains, m_addresses, m_customPresets, this);
+			m_domains, m_addresses, m_customPresets, this, rule.enabled || rule.inherited);
 		dialog->setWindowTitle(COptionsWindow::tr("Edit %1").arg(rule.setting));
 		dialog->setAttribute(Qt::WA_DeleteOnClose);
 		dialog->setWindowModality(Qt::WindowModal);
@@ -3689,6 +3727,16 @@ private:
 			for (auto it = desired[sourceIndex].constBegin(); it != desired[sourceIndex].constEnd(); ++it) {
 				const QStringList before = m_snapshots[sourceIndex].value(it.key());
 				if (before == it.value()) continue;
+				if (it.key().startsWith("NetworkDnsFilter")) {
+					const int limit = DnsFilterMaxLength(it.key());
+					for (const QString& value : it.value()) {
+						if (value.size() <= limit) continue;
+						QMessageBox::warning(this, COptionsWindow::tr("DNS Configuration Manager"),
+							COptionsWindow::tr("%1 in %2 supports at most %3 characters per value. Shorten the rule before applying.")
+								.arg(it.key(), m_sources[sourceIndex].label).arg(limit));
+						return false;
+					}
+				}
 				if (!matches(sourceIndex, it.key(), before)) {
 					QMessageBox::warning(this, COptionsWindow::tr("DNS Configuration Manager"),
 						COptionsWindow::tr("The setting %1 in %2 changed outside this window. Refresh before applying to avoid overwriting it.").arg(it.key(), m_sources[sourceIndex].label));
@@ -3826,6 +3874,8 @@ private:
 	bool m_loading = false;
 	bool m_refreshQueued = false;
 	bool m_readOnlyStateDirty = false;
+	QTimer m_searchTimer;
+	QVector<int> m_ruleOrder;
 	int m_warningSource = -2;
 	QMap<int, QStringList> m_ruleWarnings;
 	quint64 m_rulesGeneration = 0;
@@ -3835,10 +3885,11 @@ QPointer<CDnsManagerDialog> g_pDnsManagerDialog;
 
 }
 
-bool COptionsWindow::ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error)
+bool COptionsWindow::ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error, bool enabled)
 {
-	if (raw.size() > DnsFilterMaxLength) {
-		if (error) *error = tr("This setting supports at most %1 characters, including the process selector and tags. Shorten the value before saving.").arg(DnsFilterMaxLength);
+	const int maxLength = DnsFilterMaxLength(enabled ? "NetworkDnsFilter" : "NetworkDnsFilterDisabled");
+	if (raw.size() > maxLength) {
+		if (error) *error = tr("This setting supports at most %1 characters, including the process selector and tags. Shorten the value before saving.").arg(maxLength);
 		return false;
 	}
 	if (domain.trimmed().isEmpty() || domain.contains(',') || domain.contains(';') || domain.contains('=') || domain.contains(':')) {

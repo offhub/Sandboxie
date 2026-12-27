@@ -395,6 +395,7 @@ void DNS_LogConfigNoMatchingFilter(const WCHAR* domain);
 void DNS_LogConfigWildcardFound(const WCHAR* domain);
 void DNS_LogConfigNegatedWildcard(const WCHAR* domain);
 void DNS_LogConfigNegatedType(const WCHAR* type, const WCHAR* domain);
+void DNS_LogTypeLimit(ULONG index);
 void DNS_LogConfigInvalidType(const WCHAR* type, const WCHAR* domain);
 void DNS_LogConfigTypeFilterApplied(const WCHAR* domain, const WCHAR* types_str, USHORT type_count, ULONG applied_count, BOOLEAN has_wildcard);
 void DNS_LogConfigDnsTraceEnabled(void);

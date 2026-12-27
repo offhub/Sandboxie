@@ -17,7 +17,7 @@ public:
 	COptionsWindow(const QSharedPointer<CSbieIni>& pBox, const QString& Name, QWidget *parent = Q_NULLPTR);
 	~COptionsWindow();
 
-	static bool ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error);
+	static bool ValidateDnsFilter(const QString& raw, const QString& domain, const QStringList& ips, QString* error, bool enabled);
 
 	virtual void accept() {}
 	virtual void reject();

@@ -1755,6 +1755,7 @@ static BOOLEAN DNS_LoadFilterEntries(void)
 typedef struct _DNS_TYPE_PARSE_CONTEXT {
     DNS_TYPE_FILTER* filter;
     const WCHAR* domain;
+    BOOLEAN truncated;
 } DNS_TYPE_PARSE_CONTEXT;
 
 static BOOLEAN DNS_ParseTypeFilterTag(
@@ -1790,10 +1791,12 @@ static BOOLEAN DNS_ParseTypeFilterTag(
         if (context->filter->negated_count < MAX_DNS_TYPE_FILTERS - 1) {
             context->filter->negated_types[context->filter->negated_count++] = parsed_type;
             DNS_LogConfigNegatedType(type_buf, context->domain);
-        }
+        } else
+            context->truncated = TRUE;
     } else if (context->filter->type_count < MAX_DNS_TYPE_FILTERS - 1) {
         context->filter->allowed_types[context->filter->type_count++] = parsed_type;
-    }
+    } else
+        context->truncated = TRUE;
 
     return TRUE;
 }
@@ -1830,8 +1833,10 @@ static void DNS_LoadTypeFilterEntries(void)
             continue;
         memset(type_filter, 0, sizeof(DNS_TYPE_FILTER));
 
-        DNS_TYPE_PARSE_CONTEXT context = { type_filter, domain_buf };
+        DNS_TYPE_PARSE_CONTEXT context = { type_filter, domain_buf, FALSE };
         SbieDll_EnumTagValues(options, DNS_ParseTypeFilterTag, &context, L'=', L';');
+        if (context.truncated)
+            DNS_LogTypeLimit(index);
         if (type_filter->type_count == 0 && type_filter->negated_count == 0 &&
             !type_filter->has_wildcard && !type_filter->wildcard_negated) {
             Dll_Free(type_filter);

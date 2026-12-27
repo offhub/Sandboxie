@@ -991,7 +991,7 @@ bool COptionsWindow::ValidateDnsFilters()
 			continue;
 
 		QString error;
-		if (!ValidateDnsFilter(DnsFilterEntry(item), item->text(1), item->text(2).split(';', Qt::SkipEmptyParts), &error)) {
+		if (!ValidateDnsFilter(DnsFilterEntry(item), item->text(1), item->text(2).split(';', Qt::SkipEmptyParts), &error, item->checkState(0) == Qt::Checked)) {
 			ui.treeDns->setCurrentItem(item);
 			ui.treeDns->scrollToItem(item);
 			QMessageBox::warning(this, "Sandboxie-Plus", tr("DNS filter row %1 (%2)\n%3").arg(i + 1).arg(item->text(1), error));
