@@ -1416,7 +1416,7 @@ _FX ULONG SbieApi_UpdateConf(
     if (setting_name)
         wcsncpy(x_setting, setting_name, 64);
 
-    Input.Length        = wcslen(value_ptr) * sizeof(WCHAR);
+    Input.Length        = value_ptr ? wcslen(value_ptr) * sizeof(WCHAR) : 0;
     Input.MaximumLength = Input.Length + sizeof(WCHAR);
     Input.Buffer        = (ULONG64)(ULONG_PTR)value_ptr;
 
