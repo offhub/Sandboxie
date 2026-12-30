@@ -125,7 +125,7 @@ _FX NTSTATUS Key_Callback(void *Context, void *Arg1, void *Arg2)
     ULONG nlen = 0;
     WCHAR *nptr = 0;
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG spid;  //sandboxed process id
+    ULONG spid = 0;  // sandboxed process id
 
     // In later versions of Win 10, there are several cases where sandboxed IE will be making RPC calls into host processes for certain functions.
     // We can detect this because the host process will be using an Sbie thread token.
@@ -148,10 +148,14 @@ _FX NTSTATUS Key_Callback(void *Context, void *Arg1, void *Arg2)
         if (proc == PROCESS_TERMINATED)
             return STATUS_PROCESS_IS_TERMINATING;
 
-        spid = GetThreadTokenOwnerPid();    // Get pid for the sandboxed process that created this token
+        // Only host value redirection needs the sandboxed token owner's PID.
+        if (!proc && (NotifyEvent == RegNtPreQueryValueKey ||
+                      NotifyEvent == RegNtPreSetValueKey))
+            spid = GetThreadTokenOwnerPid();
+
         if (NotifyEvent == RegNtPreQueryValueKey)
         {
-            if ((!proc) && spid)    // if current process not in sandbox (i.e. a host process), and current thread is using an Sbie token
+            if (spid)
             {
                 Process_GetProcessName(Driver_Pool, (ULONG_PTR)PsGetCurrentProcessId(), &nbuf, &nlen, &nptr);
                 if (nbuf)
@@ -169,7 +173,7 @@ _FX NTSTATUS Key_Callback(void *Context, void *Arg1, void *Arg2)
 
         else if (NotifyEvent == RegNtPreSetValueKey)
         {
-            if ((!proc) && spid)
+            if (spid)
             {
                 REG_SET_VALUE_KEY_INFORMATION *pSetInfo = (REG_SET_VALUE_KEY_INFORMATION*)Arg2;
                 status = Key_StoreValue(proc, pSetInfo, spid);
