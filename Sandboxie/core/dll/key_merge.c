@@ -108,6 +108,7 @@ static NTSTATUS Key_MergeSubkeys(
 static NTSTATUS Key_MergeValues(
     KEY_MERGE *merge, KEY_MERGE *TrueMerge, HANDLE CopyHandle);
 
+static void Key_MergeFreeList(LIST *list);
 static void Key_MergeFree(KEY_MERGE *merge, BOOLEAN FreeMergeItself);
 
 static NTSTATUS Key_GetMergedValue(
@@ -283,14 +284,27 @@ _FX NTSTATUS Key_Merge(
         status = STATUS_SUCCESS;
     }
 
+    // Both builders can fail after appending entries. Only retry the failed
+    // collection, keeping the other collection and its nodes intact.
     if (NT_SUCCESS(status) && want_subkeys && (! merge->subkeys_merged)) {
+        ULONGLONG previous_version = merge->last_paths_version;
+        LARGE_INTEGER previous_write = merge->last_write_time;
         status = Key_MergeSubkeys(merge, TrueMerge, CopyHandle);
-        merge->subkeys_merged = TRUE;
+        merge->subkeys_merged = NT_SUCCESS(status);
+        if (!merge->subkeys_merged) {
+            Key_MergeFreeList(&merge->subkeys);
+            merge->last_index = 0;
+            merge->last_subkey = NULL;
+            merge->last_paths_version = previous_version;
+            merge->last_write_time = previous_write;
+        }
     }
 
     if (NT_SUCCESS(status) && want_values && (! merge->values_merged)) {
         status = Key_MergeValues(merge, TrueMerge, CopyHandle);
-        merge->values_merged = TRUE;
+        merge->values_merged = NT_SUCCESS(status);
+        if (!merge->values_merged)
+            Key_MergeFreeList(&merge->values);
     }
 
     //
@@ -303,8 +317,8 @@ _FX NTSTATUS Key_Merge(
 
     if (! NT_SUCCESS(status))
         LeaveCriticalSection(&Key_Handles_CritSec);
-
-    *out_merge = merge;
+    else
+        *out_merge = merge;
     return status;
 }
 
@@ -1365,24 +1379,21 @@ TrueHandleFinish:
 //---------------------------------------------------------------------------
 
 
+_FX void Key_MergeFreeList(LIST *list)
+{
+    void *entry;
+    while ((entry = List_Head(list)) != NULL) {
+        List_Remove(list, entry);
+        Dll_Free(entry);
+    }
+}
+
+
 _FX void Key_MergeFree(
     KEY_MERGE *merge, BOOLEAN FreeMergeItself)
 {
-    while (1) {
-        KEY_MERGE_SUBKEY *subkey = List_Head(&merge->subkeys);
-        if (! subkey)
-            break;
-        List_Remove(&merge->subkeys, subkey);
-        Dll_Free(subkey);
-    }
-
-    while (1) {
-        KEY_MERGE_VALUE *value = List_Head(&merge->values);
-        if (! value)
-            break;
-        List_Remove(&merge->values, value);
-        Dll_Free(value);
-    }
+    Key_MergeFreeList(&merge->subkeys);
+    Key_MergeFreeList(&merge->values);
 
     if (FreeMergeItself)
         Dll_Free(merge);
