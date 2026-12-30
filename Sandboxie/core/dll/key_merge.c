@@ -941,6 +941,54 @@ _FX NTSTATUS Key_MergeCacheSubkeys(KEY_MERGE *merge, HANDLE TrueHandle)
 
 
 //---------------------------------------------------------------------------
+// Key_SortValues
+//---------------------------------------------------------------------------
+
+
+_FX void Key_SortValues(LIST *values)
+{
+    ULONG width, count = (ULONG)List_Count(values);
+
+    // Merge adjacent runs in place. LIST.count is a signed int, so doubling
+    // the unsigned run width cannot wrap before it reaches the list length.
+    for (width = 1; width < count; width *= 2) {
+        KEY_MERGE_VALUE *left = List_Head(values);
+        while (left) {
+            KEY_MERGE_VALUE *right = left;
+            ULONG left_count = width, right_count = width;
+            ULONG offset = 0;
+            while (offset < width && right) {
+                right = List_Next(right);
+                ++offset;
+            }
+            if (!right)
+                break;
+
+            while (left_count && right_count && right) {
+                // Equal names keep their original enumeration order.
+                if (_wcsicmp(left->name, right->name) <= 0) {
+                    left = List_Next(left);
+                    --left_count;
+                } else {
+                    KEY_MERGE_VALUE *next = List_Next(right);
+                    List_Remove(values, right);
+                    List_Insert_Before(values, left, right);
+                    right = next;
+                    --right_count;
+                }
+            }
+            // Any remaining right-hand entries are already in position.
+            while (right_count && right) {
+                right = List_Next(right);
+                --right_count;
+            }
+            left = right;
+        }
+    }
+}
+
+
+//---------------------------------------------------------------------------
 // Key_MergeCacheValues
 //---------------------------------------------------------------------------
 
@@ -952,11 +1000,11 @@ _FX NTSTATUS Key_MergeCacheValues(KEY_MERGE *merge, HANDLE TrueHandle)
     ULONG len;
     KEY_VALUE_FULL_INFORMATION *info;
     ULONG index;
-    KEY_MERGE_VALUE *value, *value2;
+    KEY_MERGE_VALUE *value;
+    BOOLEAN needs_sort = FALSE;
 
     //
-    // get the values from the TrueHandle and insert them,
-    // in sorted alphabetical order, into the merge
+    // Collect visible host values before applying boxed overrides.
     //
 
     info_len = 128;         // at least sizeof(KEY_VALUE_FULL_INFORMATION)
@@ -1015,25 +1063,29 @@ _FX NTSTATUS Key_MergeCacheValues(KEY_MERGE *merge, HANDLE TrueHandle)
             continue;
         }
 
-        //
-        // find where to insert it
-        //
-
-        value2 = List_Head(&merge->values);
-        while (value2) {
-            if (_wcsicmp(value2->name, value->name) > 0)
-                break;
-            value2 = List_Next(value2);
+        if (!needs_sort && List_Tail(&merge->values)) {
+            KEY_MERGE_VALUE *tail = List_Tail(&merge->values);
+            KEY_MERGE_VALUE *head = List_Head(&merge->values);
+            if (_wcsicmp(tail->name, value->name) > 0) {
+                if (_wcsicmp(value->name, head->name) < 0) {
+                    List_Insert_Before(&merge->values, head, value);
+                    value = NULL;
+                } else {
+                    // Stop testing endpoints once an interior insertion is needed.
+                    needs_sort = TRUE;
+                }
+            }
         }
-        if (value2)
-            List_Insert_Before(&merge->values, value2, value);
-        else
+        if (value)
             List_Insert_After(&merge->values, NULL, value);
 
         ++index;
     }
 
     Dll_Free(info);
+    if (needs_sort) {
+        Key_SortValues(&merge->values);
+    }
     return STATUS_SUCCESS;
 }
 
