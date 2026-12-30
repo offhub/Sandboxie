@@ -23,6 +23,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - cross-boundary handle-duplication broker (API_DUPLICATE_OBJECT) is now disabled by default 
   - it has no known use in normal operation and widens the sandbox boundary; a box that needs it must set 'AllowCrossBoundaryHandleDuplication=y', and blocked attempts are logged as SBIE2340 (naming the program) so it can be allowed for a specific peer via OpenIpcPath=$:ProcessName.exe or AllowUnnamedSectionDuplication=y
 - improved INI syntax highlighting and added an option to hide INI tooltips while following documentation
+- reduced registry overhead by reusing name buffers and skipping unnecessary token lookups
 
 ### Fixed
 - fixed commands sent to SandMan during startup being lost before connection [#5808](https://github.com/sandboxie-plus/Sandboxie/pull/5808)
@@ -36,6 +37,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - fixed INI saves silently discarding pending form edits and Sandbox Options accepting failed INI writes
 - fixed separated user folders missing from directory listings in privacy mode or with write-only access rules
 - fixed a SandMan crash when choosing Quit in the certificate reminder while Global Settings was open
+- fixed registry path buffer sizing and incomplete registry listings after failed enumeration attempts
 
 ### Removed
 - removed support for building Sandboxie-Plus with Qt 5
