@@ -191,7 +191,13 @@ _FX void *Dll_AllocFromPool(POOL *pool, ULONG size, BOOLEAN can_fail)
 
 _FX void *Dll_Alloc(ULONG size)
 {
-    return Dll_AllocFromPool(Dll_Pool, size, FALSE);
+    return Dll_AllocEx(size, FALSE);
+}
+
+
+_FX void *Dll_AllocEx(ULONG size, BOOLEAN can_fail)
+{
+    return Dll_AllocFromPool(Dll_Pool, size, can_fail);
 }
 
 

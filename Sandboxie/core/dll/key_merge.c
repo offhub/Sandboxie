@@ -44,7 +44,10 @@ typedef struct _KEY_MERGE {
     void *last_subkey;
 
     BOOLEAN values_merged;
+    BOOLEAN value_index_tried;
+    BOOLEAN value_index_sorted;
     LIST values;
+    struct _KEY_MERGE_VALUE **value_index;
 
     ULONG name_len;     // in bytes, excluding NULL
     WCHAR name[0];
@@ -1444,11 +1447,109 @@ _FX void Key_MergeFreeList(LIST *list)
 _FX void Key_MergeFree(
     KEY_MERGE *merge, BOOLEAN FreeMergeItself)
 {
+    if (merge->value_index) {
+        Dll_Free(merge->value_index);
+        merge->value_index = NULL;
+    }
+    merge->value_index_tried = FALSE;
+    merge->value_index_sorted = FALSE;
     Key_MergeFreeList(&merge->subkeys);
     Key_MergeFreeList(&merge->values);
 
     if (FreeMergeItself)
         Dll_Free(merge);
+}
+
+
+//---------------------------------------------------------------------------
+// Key_IndexValues
+//---------------------------------------------------------------------------
+
+
+// The caller's counted name need not have a terminator.
+static int Key_CompareValueName(
+    const KEY_MERGE_VALUE *value, const WCHAR *name, ULONG bytes)
+{
+    ULONG common = value->name_len < bytes ? value->name_len : bytes;
+    int cmp = common ? _wcsnicmp(value->name, name, common / sizeof(WCHAR)) : 0;
+    if (cmp || value->name_len == bytes)
+        return cmp;
+    return value->name_len < bytes ? -1 : 1;
+}
+
+
+// The caller holds Key_Handles_CritSec. Only index the final per-handle list.
+_FX void Key_IndexValues(KEY_MERGE *merge)
+{
+    ULONG count, bytes, i;
+    KEY_MERGE_VALUE **index, *value;
+    BOOLEAN sorted = TRUE;
+
+    if (merge->value_index_tried || !merge->values_merged)
+        return;
+    merge->value_index_tried = TRUE;
+    count = List_Count(&merge->values);
+    // Bound optional storage and leave room for the pool allocation header.
+    if (count < 64 || count > 1024 * 1024)
+        return;
+
+    bytes = count * (ULONG)sizeof(*index);
+    index = Dll_AllocEx(bytes, TRUE);
+    if (!index) {
+        return;
+    }
+
+    value = List_Head(&merge->values);
+    for (i = 0; i < count && value; ++i) {
+        // Keep enumeration order even if names cannot be searched unambiguously.
+        if (sorted && i && Key_CompareValueName(index[i - 1],
+                value->name, value->name_len) >= 0)
+            sorted = FALSE;
+        index[i] = value;
+        value = List_Next(value);
+    }
+    if (i != count || value) {
+        Dll_Free(index);
+    } else {
+        merge->value_index = index;
+        merge->value_index_sorted = sorted;
+    }
+}
+
+
+_FX KEY_MERGE_VALUE *Key_FindMergedValue(
+    KEY_MERGE *merge, const WCHAR *name, ULONG bytes, BOOLEAN multiple)
+{
+    KEY_MERGE_VALUE *value;
+
+    Key_IndexValues(merge);
+    if (merge->value_index_sorted) {
+        ULONG lo = 0, hi = List_Count(&merge->values);
+        value = NULL;
+        while (lo < hi) {
+            ULONG mid = lo + (hi - lo) / 2;
+            KEY_MERGE_VALUE *candidate = merge->value_index[mid];
+            int cmp = Key_CompareValueName(candidate, name, bytes);
+            if (cmp < 0)
+                lo = mid + 1;
+            else if (cmp > 0)
+                hi = mid;
+            else {
+                value = candidate;
+                break;
+            }
+        }
+    } else {
+        value = List_Head(&merge->values);
+        while (value) {
+            if (value->name_len == bytes && (multiple ?
+                    _wcsicmp(value->name, name) == 0 :
+                    _wcsnicmp(value->name, name, bytes / sizeof(WCHAR)) == 0))
+                break;
+            value = List_Next(value);
+        }
+    }
+    return value;
 }
 
 

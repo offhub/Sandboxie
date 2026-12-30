@@ -24,6 +24,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   - it has no known use in normal operation and widens the sandbox boundary; a box that needs it must set 'AllowCrossBoundaryHandleDuplication=y', and blocked attempts are logged as SBIE2340 (naming the program) so it can be allowed for a specific peer via OpenIpcPath=$:ProcessName.exe or AllowUnnamedSectionDuplication=y
 - improved INI syntax highlighting and added an option to hide INI tooltips while following documentation
 - reduced registry overhead by reusing name buffers and skipping unnecessary token lookups
+- improved enumeration and lookup performance for registry keys with many values
 
 ### Fixed
 - fixed commands sent to SandMan during startup being lost before connection [#5808](https://github.com/sandboxie-plus/Sandboxie/pull/5808)

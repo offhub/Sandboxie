@@ -389,6 +389,7 @@ BOOLEAN Dll_FreeUnusedHooks(void);
 void *Dll_Alloc(ULONG size);
 void *Dll_AllocTemp(ULONG size);
 // can_fail returns NULL on exhaustion, including in boxed processes.
+void *Dll_AllocEx(ULONG size, BOOLEAN can_fail);
 void *Dll_AllocTempEx(ULONG size, BOOLEAN can_fail);
 void Dll_Free(void *ptr);
 

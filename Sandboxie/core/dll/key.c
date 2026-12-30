@@ -3657,20 +3657,14 @@ _FX NTSTATUS Key_NtQueryValueKey(
     }
 
     //
-    // scan the merge to find the requested value name.  note that
+    // Find the requested value name. Note that
     // ValueName comes from the caller so we have to use case-insensitive
     // comparison for it.
     //
 
     key_handles_locked = TRUE;
 
-    value = List_Head(&merge->values);
-    while (value) {
-        if (value->name_len == ValueNameLen2 &&
-                _wcsnicmp(value->name, ValueNameBuf, ValueNameLen1) == 0)
-            break;
-        value = List_Next(value);
-    }
+    value = Key_FindMergedValue(merge, ValueNameBuf, ValueNameLen2, FALSE);
 
     if (value) {
         status = Key_GetMergedValue(
@@ -4028,15 +4022,20 @@ _FX NTSTATUS Key_NtEnumerateValueKey(
     }
 
     //
-    // scan the merge to find the requested value name
+    // Resolve the ordinal in the completed merge.
     //
 
     key_handles_locked = TRUE;
 
-    value = List_Head(&merge->values);
-    while (Index > 0 && value) {
-        value = List_Next(value);
-        --Index;
+    Key_IndexValues(merge);
+    if (merge->value_index) {
+        value = Index < (ULONG)List_Count(&merge->values) ? merge->value_index[Index] : NULL;
+    } else {
+        value = List_Head(&merge->values);
+        while (Index > 0 && value) {
+            value = List_Next(value);
+            --Index;
+        }
     }
 
     if (value) {
@@ -4164,7 +4163,7 @@ _FX NTSTATUS Key_NtQueryMultipleValueKey(
     while (EntryCount > 0) {
 
         //
-        // scan the merge to find the requested value name
+        // Find the requested value name.
         //
 
         if (ValueEntries->ValueName && ValueEntries->ValueName->Buffer) {
@@ -4175,13 +4174,7 @@ _FX NTSTATUS Key_NtQueryMultipleValueKey(
             ValueNameLen = 0;
         }
 
-        value = List_Head(&merge->values);
-        while (value) {
-            if (value->name_len == ValueNameLen &&
-                    _wcsicmp(value->name, ValueNameBuf) == 0)
-                break;
-            value = List_Next(value);
-        }
+        value = Key_FindMergedValue(merge, ValueNameBuf, ValueNameLen, TRUE);
 
         if (! value) {
             status = STATUS_OBJECT_NAME_NOT_FOUND;
