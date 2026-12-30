@@ -538,9 +538,11 @@ _FX NTSTATUS Key_GetName(
 
     if (RootDirectory) {
 
+        // Reserve the relative separator and terminator outside the query buffer.
+        ULONG suffix_bytes = objname_len + 2 * sizeof(WCHAR);
         length = 256;
         name = Dll_GetTlsNameBuffer(
-                        TlsData, TRUE_NAME_BUFFER, length + objname_len);
+                        TlsData, TRUE_NAME_BUFFER, length + suffix_bytes);
 
         if (Key_UseObjectNames)
         {
@@ -556,7 +558,7 @@ _FX NTSTATUS Key_GetName(
             if (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL || status == STATUS_INFO_LENGTH_MISMATCH) {
 
                 name = Dll_GetTlsNameBuffer(
-                    TlsData, TRUE_NAME_BUFFER, length + objname_len);
+                    TlsData, TRUE_NAME_BUFFER, length + suffix_bytes);
 
                 status = Obj_GetObjectName(RootDirectory, name, &length);
             }
@@ -571,13 +573,19 @@ _FX NTSTATUS Key_GetName(
         }
         else
         {
+            // Use spare TLS capacity without growing the buffer for the first query.
+            ULONG capacity = TlsData->name_buffer_len[TRUE_NAME_BUFFER][TlsData->name_buffer_depth];
+            ULONG reserved = suffix_bytes + 64;
+            if (capacity >= 512 + reserved)
+                length = 512;
+
             status = __sys_NtQueryKey(
                 RootDirectory, KeyNameInformation, name, length, &length);
 
             if (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL || status == STATUS_INFO_LENGTH_MISMATCH) {
 
                 name = Dll_GetTlsNameBuffer(
-                            TlsData, TRUE_NAME_BUFFER, length + objname_len);
+                            TlsData, TRUE_NAME_BUFFER, length + suffix_bytes);
 
                 status = __sys_NtQueryKey(
                     RootDirectory, KeyNameInformation, name, length, &length);
@@ -610,7 +618,7 @@ _FX NTSTATUS Key_GetName(
 
     } else if (objname_len) {
 
-        name = Dll_GetTlsNameBuffer(TlsData, TRUE_NAME_BUFFER, objname_len);
+        name = Dll_GetTlsNameBuffer(TlsData, TRUE_NAME_BUFFER, objname_len + sizeof(WCHAR));
 
         *OutTruePath = name;
 
@@ -748,7 +756,7 @@ check_sandbox_prefix:
 
     if (!is_boxed_path && RootDirectory) {
       
-        name = Handle_GetRelocationPath(RootDirectory, objname_len);
+        name = Handle_GetRelocationPath(RootDirectory, objname_len + (objname_len ? sizeof(WCHAR) : 0));
         if (name) {
 
             *OutTruePath = name;
@@ -765,6 +773,9 @@ check_sandbox_prefix:
             }
 
             *name = L'\0';
+            length = (ULONG)(name - *OutTruePath);
+            if (length < Key_RegistryLen)
+                return STATUS_OBJECT_PATH_SYNTAX_BAD;
         }
     }
 
@@ -774,8 +785,14 @@ check_sandbox_prefix:
     // still be missing its null terminator.
     //
 
+    // Each prefix substitution below fits within the full resolved name.
+    // Reserve the terminator and allow for TLS padding and page rounding.
+    ULONGLONG copy_chars = (ULONGLONG)Dll_BoxKeyPathLen + length + 1;
+    if (copy_chars > ((ULONG)-1 - 64 - (PAGE_SIZE - 1)) / sizeof(WCHAR))
+        return STATUS_NAME_TOO_LONG;
+
     name = Dll_GetTlsNameBuffer(
-                TlsData, COPY_NAME_BUFFER, Dll_BoxKeyPathLen + length);
+                TlsData, COPY_NAME_BUFFER, (ULONG)(copy_chars * sizeof(WCHAR)));
 
     *OutCopyPath = name;
 
